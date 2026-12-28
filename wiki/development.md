@@ -22,7 +22,9 @@ From `/workspace/git4mc`, run:
 ./gradlew build
 ```
 
-If Java is not on `PATH`, set `JAVA_HOME=/workspace/git4mc-tools/jdk25` before running Gradle.
+If Java is not on `PATH`, set `JAVA_HOME=/workspace/git4mc-tools/jdk25` before running Gradle. Set `GRADLE_USER_HOME=/workspace/git4mc-tools/gradle-home` to keep downloaded Gradle dependencies in the workspace.
+
+The initial scaffold build succeeds with these settings. JGit is bundled explicitly in the mod jar because Loom's `include` task does not accept JGit's timestamped version format. The `jgitBundle` configuration excludes SLF4J, which is supplied by the Minecraft server.
 
 ## Documentation workflow
 

@@ -7,3 +7,5 @@
 - Added JGit as the planned Git engine.
 - Created the initial English wiki structure.
 - Configured the GitHub remote `SassoBullo/git4mc`.
+- Fixed Gradle configuration-cache resource expansion.
+- Verified a successful build and confirmed that JGit is bundled in the mod jar.

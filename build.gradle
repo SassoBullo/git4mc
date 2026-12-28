@@ -17,21 +17,31 @@ loom {
 	}
 }
 
+configurations {
+	jgitBundle
+}
+
 dependencies {
 	minecraft "com.mojang:minecraft:${project.minecraft_version}"
 	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
 	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+	implementation "org.eclipse.jgit:org.eclipse.jgit:${jgit_version}"
 
-	// Bundle JGit so the server does not need a git executable.
-	include "org.eclipse.jgit:org.eclipse.jgit:${jgit_version}"
+	// Loom's include task does not accept JGit's timestamped versions.
+	// Resolve a separate bundle and add it to the jar below instead.
+	jgitBundle("org.eclipse.jgit:org.eclipse.jgit:${jgit_version}") {
+		exclude group: "org.slf4j"
+	}
 }
 
 processResources {
-	inputs.property "version", project.version
-	inputs.property "mod_id", project.mod_id
+	def modVersion = project.version
+	def modId = project.mod_id
+	inputs.property "version", modVersion
+	inputs.property "mod_id", modId
 
 	filesMatching("fabric.mod.json") {
-		expand "version": project.version, "mod_id": project.mod_id
+		expand "version": modVersion, "mod_id": modId
 	}
 }
 
@@ -48,6 +58,16 @@ java {
 jar {
 	inputs.property "projectName", project.name
 	archiveBaseName.set(project.archives_base_name)
+	duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+
+	from {
+		configurations.jgitBundle.collect { it.isDirectory() ? it : zipTree(it) }
+	} {
+		exclude "META-INF/*.SF"
+		exclude "META-INF/*.DSA"
+		exclude "META-INF/*.RSA"
+		exclude "module-info.class"
+	}
 }
 
 publishing {

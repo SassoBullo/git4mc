@@ -1,0 +1,9 @@
+.gradle/
+build/
+run/
+.idea/
+*.iml
+.settings/
+.classpath
+.project
+.git4mc/

@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "${mod_id}",
+  "version": "${version}",
+  "name": "git4mc",
+  "description": "Git-like repositories, commits, local releases, and schematic exports for Minecraft builds.",
+  "authors": [
+    "SassoBullo"
+  ],
+  "contact": {
+    "sources": "https://github.com/SassoBullo/git4mc"
+  },
+  "license": "MIT",
+  "environment": "server",
+  "entrypoints": {
+    "main": [
+      "com.sassobullo.git4mc.Git4Mc"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "~26.3",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}

@@ -4,8 +4,9 @@
 
 - Minecraft Java Edition **26.3**
 - Java **25**
-- Fabric Loader **0.20.1** and server-side mod ID `git4mc`
-- No system Git installation or client mod is required
+- Fabric Loader **0.20.1** and mod ID `git4mc`
+- The Fabric metadata environment is `*`, so the mod also initializes on the integrated server used by singleplayer. All repository and world logic remains server-side; a dedicated server needs no client mod, while singleplayer uses the same jar in the client's `mods` directory.
+- No system Git installation is required
 
 ## Current modules
 

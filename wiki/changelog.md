@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 — singleplayer compatibility
+
+- Changed the Fabric metadata environment from `server` to `*` so Fabric Loader also initializes the mod on the integrated server used by singleplayer. The repository, command, chest-GUI, workspace, release, and export logic remains server-side.
+- Added a task handoff and documentation for the packaging rule; the 0.1.1 artifact is built with the same Java 25 / Fabric 26.3 toolchain and full test suite as 0.1.0.
+
+## 0.1.0 — initial release
 
 - Implemented the `/git4mc` command tree and server-side chest GUI equivalents, including quoted-phrase syntax for slash-containing release names.
 - Added save-backed JGit repositories, commits, checkouts, and local annotated-tag releases. Release export and loading resolve the exact `refs/tags/<name>` path, so a same-named branch cannot override a release.
@@ -14,7 +19,7 @@
 - Added root `AGENTS.md` with compact agent operating instructions linked from the wiki and task queue.
 - Verification: 117 unit tests green on a clean Java 25 build; the console-runnable command surface, export/download byte-fidelity, entity-only restore with riders, and restart persistence were runtime-verified on a fresh isolated server. Client-dependent GUI, chat-prompt, and teleport behavior is statically reviewed only and pending real-client verification (see the [subagent guide](agent-guide.md) verification status).
 
-## 0.1.0 — initial scaffold
+### Project setup
 
 - Created the Fabric 26.3 server-side mod scaffold.
 - Added the Gradle wrapper and workspace-local Java setup notes.

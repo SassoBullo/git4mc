@@ -49,7 +49,8 @@ This page is the entry point for future coding agents working on git4mc. It desc
 
 ## Storage and runtime invariants
 
-- The mod is server-side. No client mod is required for commands, chest GUIs, or manual file delivery.
+- The mod is server-side. No client mod is required for commands, chest GUIs, or manual file delivery on a dedicated server.
+- Keep `fabric.mod.json` at `"environment": "*"`: the code has no client-only features, but a `"server"` value prevents Fabric Loader from initializing the mod inside the physical client's integrated singleplayer server, so `/git4mc` would be absent there.
 - Repository data, working snapshots, releases, exports, and HTTP configuration survive restarts in the server save.
 - Builds use the shared workspace dimension, not one dimension per repository.
 - Repository snapshots are sparse gzip-compressed vanilla structure NBT: only exact vanilla-air records are omitted, while cave air, void air, and modded air-like records are retained. Schematic export uses a separate dense path — an explicit record for every position of the exported volume, omitted positions filled with exact vanilla air only — with separate compressed/uncompressed quotas enforced after expansion. Do not conflate the two format paths.

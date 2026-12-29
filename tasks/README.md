@@ -30,8 +30,9 @@ This directory is a handoff queue, not a second user-facing wiki. Each file desc
 | 13 | [Wiki consistency pass](13-wiki-consistency.md) | Bring behavior documentation in line with the finished implementation. | Complete |
 | 14 | [Clean build and isolated smoke](14-build-smoke.md) | Run Java 25 tests/build and a fresh server-save smoke test. | Complete |
 | 15 | [Final review and publish](15-review-publish.md) | Review the diff, exclude generated files and secrets, commit, and push. | Complete (2026-12-29) |
+| 16 | [Singleplayer loader compatibility](16-singleplayer-compatibility.md) | Allow the integrated singleplayer server to load the mod and prepare the 0.1.1 release. | Complete (2026-12-29) |
 
-All 15 tasks are complete; task 15 performed the final review and published the work to `origin/main` (the commit SHA and push result are recorded in the task 15 handoff notes and the publishing response). Task 12's console-scope verification and task 14's clean-build smoke are the current verification baseline; client-dependent GUI, chat-prompt, block-placement, and teleport behavior remains pending real-client verification (recorded in the task 12 handoff notes and the [subagent guide](../wiki/agent-guide.md) verification status).
+All 16 tasks are complete; task 15 performed the final review and published the initial work to `origin/main`, and task 16 prepared the singleplayer-compatible 0.1.1 packaging fix. Task 12's console-scope verification and task 14's clean-build smoke remain the functional verification baseline; task 16 verifies loader metadata and artifact packaging, but real-client GUI, chat-prompt, block-placement, and teleport behavior remains pending the user's singleplayer run (recorded in the task handoff notes and the [subagent guide](../wiki/agent-guide.md) verification status).
 
 ## Status convention
 

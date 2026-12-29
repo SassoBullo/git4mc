@@ -1,0 +1,863 @@
+package com.sassobullo.git4mc.workspace;
+
+import com.sassobullo.git4mc.Git4Mc;
+import com.sassobullo.git4mc.repo.RepoManager;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.Vec3i;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.storage.LevelData;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.Set;
+
+/**
+ * Server-side entry point for repository workspaces.
+ *
+ * <p>Commands should call these methods from the server thread.  The manager
+ * deliberately does not schedule work onto another thread: silently returning
+ * before a capture or restoration would make command results and snapshot
+ * writes race with world access.</p>
+ */
+public final class WorkspaceManager {
+    public static final ResourceKey<Level> WORKSPACE_DIMENSION = WorkspaceLayout.WORKSPACE_DIMENSION;
+    public static final ResourceKey<Level> WORKSPACE_LEVEL = WorkspaceLayout.WORKSPACE_LEVEL;
+
+    private static final String ACTIVE_REPOSITORY_FILE = "active-repository";
+
+    private final MinecraftServer server;
+    private final RepoManager repositories;
+    private final WorkspaceLayout layout;
+    private final Path activeRepositoryFile;
+    private final Object activeMutex = new Object();
+    private volatile String activeRepository;
+
+    public WorkspaceManager(MinecraftServer server, RepoManager repositories) {
+        this(server, repositories, WorkspaceLayout.forRepositoryRoot(
+                Objects.requireNonNull(repositories, "repositories").root()));
+    }
+
+    public WorkspaceManager(RepoManager repositories, MinecraftServer server) {
+        this(server, repositories);
+    }
+
+    public WorkspaceManager(MinecraftServer server, Path repositoryRoot) {
+        this(server, new RepoManager(repositoryRoot));
+    }
+
+    public WorkspaceManager(
+            MinecraftServer server, RepoManager repositories, WorkspaceLayout layout
+    ) {
+        this.server = Objects.requireNonNull(server, "server");
+        this.repositories = Objects.requireNonNull(repositories, "repositories");
+        this.layout = Objects.requireNonNull(layout, "layout");
+        Path stateFile = this.layout.stateFile().orElse(null);
+        this.activeRepositoryFile = stateFile == null
+                ? null
+                : stateFile.resolveSibling(ACTIVE_REPOSITORY_FILE);
+        this.activeRepository = loadActiveRepository();
+    }
+
+    public MinecraftServer server() {
+        return server;
+    }
+
+    public RepoManager repositories() {
+        return repositories;
+    }
+
+    public RepoManager repoManager() {
+        return repositories;
+    }
+
+    public WorkspaceLayout layout() {
+        return layout;
+    }
+
+    /**
+     * Returns the shared workspace level or throws an explicit error when the
+     * data-pack dimension has not been loaded.
+     */
+    public ServerLevel workspaceLevel() {
+        requireServerThread();
+        ServerLevel level = server.getLevel(WorkspaceLayout.WORKSPACE_DIMENSION);
+        if (level == null) {
+            throw new IllegalStateException("Workspace dimension '" + WorkspaceLayout.DIMENSION_ID
+                    + "' is not loaded; check data/git4mc/dimension/workspace.json and reload data packs");
+        }
+        int minY = level.dimensionType().minY();
+        int height = level.dimensionType().height();
+        if (minY != 0 || height != WorkspaceLayout.REGION_HEIGHT) {
+            throw new IllegalStateException("Workspace dimension '" + WorkspaceLayout.DIMENSION_ID
+                    + "' must have min_y=0 and height=256, but has min_y=" + minY
+                    + " and height=" + height);
+        }
+        return level;
+    }
+
+    /** Alias for {@link #workspaceLevel()}. */
+    public ServerLevel getWorkspaceLevel() {
+        return workspaceLevel();
+    }
+
+    /**
+     * Creates/opens a repository and initializes its region on first assignment.
+     * Repeating initialization is idempotent and does not erase an existing build.
+     */
+    public WorkspaceLayout.Region initializeWorkspace(String repository) {
+        requireServerThread();
+        String validRepository = RepoManager.validateRepositoryName(repository);
+        ServerLevel level = workspaceLevel();
+        repositories.createRepository(validRepository);
+        return initializeAssignedRepository(validRepository, level);
+    }
+
+    /** Alias for {@link #initializeWorkspace(String)}. */
+    public WorkspaceLayout.Region initializeRepository(String repository) {
+        return initializeWorkspace(repository);
+    }
+
+    /** Alias for {@link #initializeWorkspace(String)}. */
+    public WorkspaceLayout.Region createWorkspace(String repository) {
+        return initializeWorkspace(repository);
+    }
+
+    /** Alias for {@link #initializeWorkspace(String)}. */
+    public WorkspaceLayout.Region initialize(String repository) {
+        return initializeWorkspace(repository);
+    }
+
+    /**
+     * Selects an existing repository, initializing its region if this is the
+     * first time its persistent layout assignment is being used.
+     */
+    public WorkspaceLayout.Region selectWorkspace(String repository) {
+        requireServerThread();
+        String validRepository = RepoManager.validateRepositoryName(repository);
+        ServerLevel level = workspaceLevel();
+        repositories.openRepository(validRepository);
+        return initializeAssignedRepository(validRepository, level);
+    }
+
+    /** Alias for {@link #selectWorkspace(String)}. */
+    public WorkspaceLayout.Region selectRepository(String repository) {
+        return selectWorkspace(repository);
+    }
+
+    /** Alias for {@link #selectWorkspace(String)}. */
+    public WorkspaceLayout.Region setActiveRepository(String repository) {
+        return selectWorkspace(repository);
+    }
+
+    private WorkspaceLayout.Region initializeAssignedRepository(
+            String repository, ServerLevel level
+    ) {
+        boolean alreadyAssigned = layout.isAssigned(repository);
+        WorkspaceLayout.Region region = layout.regionFor(repository);
+        try {
+            WorkspaceLayout.validateRegion(level, region);
+            if (!alreadyAssigned) {
+                // Assigning a repository must never erase somebody else's
+                // build.  In particular, do not call clearRegion here: an
+                // unassigned slot can already contain terrain or another
+                // repository's build.
+                if (!isRegionEmpty(level, region)) {
+                    throw new IllegalStateException("Refusing to initialize repository '"
+                            + repository + "' because its workspace region is not empty");
+                }
+                layFoundation(level, region);
+            }
+        } catch (RuntimeException | Error e) {
+            if (!alreadyAssigned) {
+                // Do not leave a refused repository looking initialized on a
+                // later select/capture call.  If persistence of the release
+                // fails, retain the original failure and report the release
+                // failure as suppressed.
+                try {
+                    layout.releaseAssignment(repository, region.slot());
+                } catch (RuntimeException releaseFailure) {
+                    e.addSuppressed(releaseFailure);
+                }
+            }
+            throw e;
+        }
+        activateRepository(repository);
+        return region;
+    }
+
+    /** Returns the selected repository, or {@code null} when none is selected. */
+    public String activeRepository() {
+        return activeRepository;
+    }
+
+    /** JavaBean-style alias for {@link #activeRepository()}. */
+    public String getActiveRepository() {
+        return activeRepository;
+    }
+
+    public Optional<String> activeRepositoryOptional() {
+        return Optional.ofNullable(activeRepository);
+    }
+
+    /** Returns the selected repository or fails with a command-friendly error. */
+    public String requireActiveRepository() {
+        String repository = activeRepository;
+        if (repository == null) {
+            throw new IllegalStateException("No git4mc workspace repository is selected");
+        }
+        return repository;
+    }
+
+    public void clearActiveRepository() {
+        activateRepository(null);
+    }
+
+    /** Selects a repository only after its name has been durably saved. */
+    private void activateRepository(String repository) {
+        synchronized (activeMutex) {
+            persistActiveRepository(repository);
+            activeRepository = repository;
+        }
+    }
+
+    private String loadActiveRepository() {
+        if (activeRepositoryFile == null || !Files.exists(activeRepositoryFile)) {
+            return null;
+        }
+        try {
+            String value = Files.readString(activeRepositoryFile, StandardCharsets.UTF_8).trim();
+            if (value.isEmpty()) {
+                return null;
+            }
+            String repository = RepoManager.validateRepositoryName(value);
+            if (layout.slotIfAssigned(repository).isEmpty()) {
+                throw new IllegalStateException("repository has no workspace assignment");
+            }
+            repositories.openRepository(repository);
+            return repository;
+        } catch (IOException | RuntimeException e) {
+            // A stale selection must not prevent the server from starting.
+            // The next explicit select operation replaces the bad file.
+            Git4Mc.LOGGER.warn("Ignoring invalid active repository state {}: {}",
+                    activeRepositoryFile, e.getMessage());
+            return null;
+        }
+    }
+
+    private void persistActiveRepository(String repository) {
+        if (activeRepositoryFile == null) {
+            return;
+        }
+        try {
+            if (repository == null) {
+                Files.deleteIfExists(activeRepositoryFile);
+                return;
+            }
+            Path parent = activeRepositoryFile.getParent();
+            if (parent == null) {
+                parent = Path.of(".").toAbsolutePath().normalize();
+            }
+            Files.createDirectories(parent);
+            Path temporary = Files.createTempFile(parent, ".active-repository-", ".tmp");
+            try {
+                Files.writeString(temporary, repository + "\n", StandardCharsets.UTF_8);
+                // Atomic-only replacement: a non-atomic fallback could copy
+                // over the existing selection and fail partway, losing it.
+                // The IOException propagates instead (activateRepository then
+                // keeps the previous in-memory selection), and the temporary
+                // file is removed below.
+                Files.move(temporary, activeRepositoryFile,
+                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                try {
+                    Files.deleteIfExists(temporary);
+                } catch (IOException ignored) {
+                    // Best-effort cleanup only.
+                }
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("Could not save active git4mc repository to "
+                    + activeRepositoryFile, e);
+        }
+    }
+
+    /** Captures a region and writes the bytes to its working-tree build.snapshot. */
+    public byte[] captureWorkspace(String repository) {
+        requireServerThread();
+        String validRepository = requireExistingRepository(repository);
+        byte[] data = captureRegion(validRepository);
+        repositories.writeSnapshot(validRepository, data);
+        return data;
+    }
+
+    /** Alias for {@link #captureWorkspace(String)}. */
+    public byte[] capture(String repository) {
+        return captureWorkspace(repository);
+    }
+
+    /** Alias for {@link #captureWorkspace(String)}. */
+    public byte[] captureBuild(String repository) {
+        return captureWorkspace(repository);
+    }
+
+    public byte[] captureActiveWorkspace() {
+        return captureWorkspace(requireActiveRepository());
+    }
+
+    /** Captures without changing the repository's working-tree snapshot file. */
+    public byte[] captureRegion(String repository) {
+        requireServerThread();
+        String validRepository = requireExistingRepository(repository);
+        WorkspaceLayout.Region region = existingRegion(validRepository);
+        ServerLevel level = workspaceLevel();
+        return BuildSnapshot.capture(level, region);
+    }
+
+    /**
+     * Restores compressed vanilla structure bytes and keeps the working-tree
+     * build.snapshot consistent with the world.
+     *
+     * <p>The transaction captures the previous working-snapshot bytes, writes
+     * the new snapshot first with atomic replacement, and restores the world
+     * second. A failed snapshot write therefore propagates before anything
+     * changed, leaving both the world and the previous file untouched. If the
+     * world restoration fails, the previous snapshot bytes are written back on
+     * a best-effort basis; a rollback failure is attached as a suppressed
+     * exception to the original failure, matching {@code CheckoutTransaction}'s
+     * reporting style.</p>
+     */
+    public void restoreWorkspace(String repository, byte[] data) {
+        requireServerThread();
+        String validRepository = RepoManager.validateRepositoryName(repository);
+        Objects.requireNonNull(data, "data");
+        // Capture the pre-transaction file bytes before anything can fail, so
+        // a failed world restoration can restore the exact previous state. A
+        // capture failure aborts before the world or the file is touched.
+        byte[] previousSnapshot =
+                repositories.snapshotStore().readWorkingSnapshot(validRepository);
+        // Write the new snapshot before touching the world: the atomic-only
+        // replacement propagates any write failure, so the world is never
+        // restored behind an unwritable snapshot file.
+        repositories.writeSnapshot(validRepository, data);
+        try {
+            restoreRegion(repository, data);
+        } catch (RuntimeException | Error restoreFailure) {
+            rollbackSnapshotWrite(validRepository, previousSnapshot, restoreFailure);
+            throw restoreFailure;
+        }
+    }
+
+    /**
+     * Writes the pre-transaction snapshot bytes back after a failed world
+     * restoration. Rollback is best effort: the original failure is preserved
+     * and a rollback failure is reported as a suppressed exception rather than
+     * hiding either side.
+     */
+    private void rollbackSnapshotWrite(
+            String repository, byte[] previousSnapshot, Throwable restoreFailure
+    ) {
+        try {
+            repositories.writeSnapshot(repository, previousSnapshot);
+        } catch (RuntimeException | Error rollbackFailure) {
+            restoreFailure.addSuppressed(rollbackFailure);
+        }
+    }
+
+    /**
+     * Restores blocks and entities without changing the repository's working
+     * snapshot file. Checkout uses this to restore the target before updating
+     * Git, and can put the old world back if the Git checkout fails.
+     */
+    public void restoreRegion(String repository, byte[] data) {
+        requireServerThread();
+        Objects.requireNonNull(data, "data");
+        String validRepository = requireExistingRepository(repository);
+        WorkspaceLayout.Region region = existingRegion(validRepository);
+        ServerLevel level = workspaceLevel();
+        WorkspaceLayout.validateRegion(level, region);
+        // Parse and validate hostile input before moving players or writing
+        // blocks. BuildSnapshot.restore repeats this check at the write site.
+        BuildSnapshot.validateSnapshot(data, level, region.size());
+        withPlayersRelocated(level, region, () -> BuildSnapshot.restore(level, region, data));
+    }
+
+    /** Alias for {@link #restoreWorkspace(String, byte[])}. */
+    public void restore(String repository, byte[] data) {
+        restoreWorkspace(repository, data);
+    }
+
+    /** Alias for {@link #restoreWorkspace(String, byte[])}. */
+    public void restoreSnapshot(String repository, byte[] data) {
+        restoreWorkspace(repository, data);
+    }
+
+    /** Restores the snapshot stored at a commit, branch, tag, or tree ref. */
+    public void restoreFromSnapshot(String repository, String ref) {
+        requireServerThread();
+        String validRepository = requireExistingRepository(repository);
+        byte[] data = repositories.readSnapshot(validRepository, ref);
+        restoreWorkspace(validRepository, data);
+    }
+
+    public void restoreActiveWorkspace(byte[] data) {
+        restoreWorkspace(requireActiveRepository(), data);
+    }
+
+    /** Explicitly resets a region and lays a bedrock foundation at Y=0. */
+    public WorkspaceLayout.Region resetWorkspace(String repository) {
+        requireServerThread();
+        String validRepository = requireExistingRepository(repository);
+        WorkspaceLayout.Region region = existingRegion(validRepository);
+        ServerLevel level = workspaceLevel();
+        resetRegion(level, region);
+        activateRepository(validRepository);
+        return region;
+    }
+
+    private void resetRegion(ServerLevel level, WorkspaceLayout.Region region) {
+        WorkspaceLayout.validateRegion(level, region);
+        withPlayersRelocated(level, region, () -> {
+            BuildSnapshot.clearRegion(level, region.origin(), region.size());
+            layFoundation(level, region);
+        });
+    }
+
+    /**
+     * Runs a destructive region operation with every intersecting player
+     * temporarily moved to the overworld respawn. Players are returned to
+     * their original position when it is safe, or to another verified safe
+     * position in the region. If no safe destination exists they remain at
+     * the overworld spawn rather than being dropped into the void.
+     */
+    private void withPlayersRelocated(
+            ServerLevel level, WorkspaceLayout.Region region, Runnable operation
+    ) {
+        List<RelocatedPlayer> players = relocatePlayers(level, region);
+        if (players.isEmpty()) {
+            operation.run();
+            return;
+        }
+        try {
+            operation.run();
+        } catch (RuntimeException | Error failure) {
+            returnPlayers(level, region, players, failure);
+            throw failure;
+        }
+        returnPlayers(level, region, players, null);
+    }
+
+    private List<RelocatedPlayer> relocatePlayers(
+            ServerLevel level, WorkspaceLayout.Region region
+    ) {
+        AABB bounds = AABB.encapsulatingFullBlocks(region.origin(), region.max());
+        List<Entity> entities = level.getEntities(
+                (Entity) null, bounds, entity -> entity instanceof ServerPlayer);
+        List<RelocatedPlayer> relocated = new ArrayList<>();
+        BlockPos fallback = null;
+        try {
+            for (Entity entity : List.copyOf(entities)) {
+                ServerPlayer player = (ServerPlayer) entity;
+                if (player.isRemoved() || !player.isAlive()) {
+                    continue;
+                }
+                if (fallback == null) {
+                    fallback = overworldRespawn();
+                }
+                RelocatedPlayer previous = new RelocatedPlayer(
+                        player, player.getX(), player.getY(), player.getZ(),
+                        player.getYRot(), player.getXRot());
+                relocated.add(previous);
+                teleport(player, server.overworld(), fallback.getX() + 0.5,
+                        fallback.getY(), fallback.getZ() + 0.5,
+                        player.getYRot(), player.getXRot());
+            }
+            return relocated;
+        } catch (RuntimeException | Error failure) {
+            // No region write has happened yet, so the original positions are
+            // still safe and can be used to undo a partial relocation.
+            for (RelocatedPlayer previous : relocated) {
+                try {
+                    teleport(previous.player(), level, previous.x(), previous.y(), previous.z(),
+                            previous.yaw(), previous.pitch());
+                } catch (RuntimeException rollbackFailure) {
+                    failure.addSuppressed(rollbackFailure);
+                }
+            }
+            throw failure;
+        }
+    }
+
+    private void returnPlayers(
+            ServerLevel level, WorkspaceLayout.Region region,
+            List<RelocatedPlayer> players, Throwable operationFailure
+    ) {
+        for (RelocatedPlayer previous : players) {
+            ServerPlayer player = previous.player();
+            if (player.isRemoved() || !player.isAlive()) {
+                continue;
+            }
+            try {
+                BlockPos original = new BlockPos(
+                        (int) Math.floor(previous.x()),
+                        (int) Math.floor(previous.y()),
+                        (int) Math.floor(previous.z()));
+                boolean originalIsSafe = region.contains(original)
+                        ? isSafeSpawn(level, region, original)
+                        : isSafePosition(level, original);
+                BlockPos destination = originalIsSafe
+                        ? original
+                        : findSafeSpawn(level, region).orElse(null);
+                if (destination == null) {
+                    // The player is still at the safe overworld respawn.
+                    Git4Mc.LOGGER.warn(
+                            "No safe destination remains for player {} after workspace restoration; leaving them at the overworld spawn",
+                            player.getName().getString());
+                    continue;
+                }
+                double x = destination.equals(original)
+                        ? previous.x() : destination.getX() + 0.5;
+                double y = destination.equals(original)
+                        ? previous.y() : destination.getY();
+                double z = destination.equals(original)
+                        ? previous.z() : destination.getZ() + 0.5;
+                teleport(player, level, x, y, z, previous.yaw(), previous.pitch());
+            } catch (RuntimeException returnFailure) {
+                if (operationFailure != null) {
+                    operationFailure.addSuppressed(returnFailure);
+                } else {
+                    Git4Mc.LOGGER.warn("Could not return player {} to a safe workspace position",
+                            player.getName().getString(), returnFailure);
+                }
+            }
+        }
+    }
+
+    private BlockPos overworldRespawn() {
+        ServerLevel overworld = server.overworld();
+        LevelData.RespawnData respawn = overworld.getWorldBorderAdjustedRespawnData(
+                overworld.getRespawnData());
+        if (!Level.OVERWORLD.equals(respawn.dimension())) {
+            respawn = overworld.getWorldBorderAdjustedRespawnData(LevelData.RespawnData.DEFAULT);
+        }
+        return respawn.pos();
+    }
+
+    private static void teleport(
+            ServerPlayer player, ServerLevel level, double x, double y, double z,
+            float yaw, float pitch
+    ) {
+        boolean moved = player.teleportTo(level, x, y, z, Set.of(), yaw, pitch, true);
+        if (!moved) {
+            throw new IllegalStateException("Could not teleport player " + player.getName().getString());
+        }
+        player.resetFallDistance();
+    }
+
+    private record RelocatedPlayer(
+            ServerPlayer player, double x, double y, double z, float yaw, float pitch
+    ) {
+    }
+
+    /** Lays a foundation without clearing any existing blocks or entities. */
+    private void layFoundation(ServerLevel level, WorkspaceLayout.Region region) {
+        WorkspaceLayout.validateRegion(level, region);
+        int foundationY = region.origin().getY();
+        BlockPos max = region.max();
+        List<BlockPos> placed = new ArrayList<>();
+        try {
+            for (int x = region.origin().getX(); x <= max.getX(); x++) {
+                for (int z = region.origin().getZ(); z <= max.getZ(); z++) {
+                    BlockPos pos = new BlockPos(x, foundationY, z);
+                    if (!level.setBlock(pos, Blocks.BEDROCK.defaultBlockState(), 3)) {
+                        throw new IllegalStateException("Could not lay workspace foundation at " + pos);
+                    }
+                    placed.add(pos);
+                }
+            }
+        } catch (RuntimeException | Error e) {
+            // Only undo writes which this call actually made.  If another
+            // writer won a race, its block must not be cleared by rollback.
+            for (int i = placed.size() - 1; i >= 0; i--) {
+                try {
+                    level.setBlock(placed.get(i), Blocks.AIR.defaultBlockState(), 3);
+                } catch (RuntimeException rollbackFailure) {
+                    e.addSuppressed(rollbackFailure);
+                }
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * Returns whether a region has no blocks, block entities, or entities.
+     *
+     * <p>Only exact vanilla air counts as empty.  Cave air, void air, and
+     * modded air-like states satisfy {@link BlockState#isAir()} but are real,
+     * distinct blocks: treating them as empty would treat them as permission
+     * to lay the foundation over existing content, and the foundation
+     * rollback would then normalize them to vanilla air.  A freshly generated
+     * workspace region is exact vanilla air, so this does not reject
+     * initialization of an unused slot.</p>
+     */
+    private boolean isRegionEmpty(ServerLevel level, WorkspaceLayout.Region region) {
+        BuildSnapshot.loadRegionChunks(level, region.origin(), region.size());
+        BlockPos max = region.max();
+        AABB bounds = AABB.encapsulatingFullBlocks(region.origin(), max);
+        if (!level.getEntities((Entity) null, bounds, entity -> true).isEmpty()) {
+            return false;
+        }
+        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+        for (int x = region.origin().getX(); x <= max.getX(); x++) {
+            for (int y = region.origin().getY(); y <= max.getY(); y++) {
+                for (int z = region.origin().getZ(); z <= max.getZ(); z++) {
+                    cursor.set(x, y, z);
+                    if (!BuildSnapshot.isExactVanillaAir(level.getBlockState(cursor))
+                            || level.getBlockEntity(cursor) != null) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /** Teleports a player to a safe position in a repository workspace. */
+    public boolean teleportToWorkspace(ServerPlayer player, String repository) {
+        requireServerThread();
+        Objects.requireNonNull(player, "player");
+        String validRepository = requireExistingRepository(repository);
+        WorkspaceLayout.Region region = existingRegion(validRepository);
+        ServerLevel level = workspaceLevel();
+        // Teleportation is navigation, not repository selection.  Selecting a
+        // workspace is an explicit operation so merely visiting a region cannot
+        // change which repository subsequent commands operate on.
+        return teleportToRegion(player, region);
+    }
+
+    /** Teleports to the currently selected repository workspace. */
+    public boolean teleportToWorkspace(ServerPlayer player) {
+        return teleportToWorkspace(player, requireActiveRepository());
+    }
+
+    /** Alias for {@link #teleportToWorkspace(ServerPlayer, String)}. */
+    public boolean teleportToRepository(ServerPlayer player, String repository) {
+        return teleportToWorkspace(player, repository);
+    }
+
+    /** Teleports to a region if a safe two-air-block destination can be found. */
+    public boolean teleportToRegion(ServerPlayer player, WorkspaceLayout.Region region) {
+        requireServerThread();
+        Objects.requireNonNull(player, "player");
+        Objects.requireNonNull(region, "region");
+        ServerLevel level = workspaceLevel();
+        WorkspaceLayout.validateRegion(level, region);
+        BlockPos destination = safeSpawn(level, region);
+        if (destination == null) {
+            return false;
+        }
+        boolean teleported = player.teleportTo(
+                level,
+                destination.getX() + 0.5,
+                destination.getY(),
+                destination.getZ() + 0.5,
+                Set.of(),
+                player.getYRot(),
+                player.getXRot(),
+                true);
+        if (teleported) {
+            player.resetFallDistance();
+        }
+        return teleported;
+    }
+
+    /**
+     * Finds a deterministic safe spawn, preferring the region centre and then
+     * scanning upwards.  A destination needs a sturdy block below and air in
+     * both the destination and the block above it.
+     */
+    public Optional<BlockPos> findSafeSpawn(ServerLevel level, WorkspaceLayout.Region region) {
+        requireServerThread();
+        Objects.requireNonNull(level, "level");
+        Objects.requireNonNull(region, "region");
+        WorkspaceLayout.validateRegion(level, region);
+        BuildSnapshot.loadRegionChunks(level, region.origin(), region.size());
+
+        BlockPos preferred = region.spawn();
+        if (isSafeSpawn(level, region, preferred)) {
+            return Optional.of(preferred);
+        }
+        BlockPos max = region.max();
+        for (int y = region.origin().getY() + 1; y < max.getY(); y++) {
+            for (int x = region.origin().getX(); x <= max.getX(); x++) {
+                for (int z = region.origin().getZ(); z <= max.getZ(); z++) {
+                    BlockPos candidate = new BlockPos(x, y, z);
+                    if (isSafeSpawn(level, region, candidate)) {
+                        return Optional.of(candidate);
+                    }
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    /** Returns a safe spawn or {@code null} when the region has no safe place. */
+    public BlockPos safeSpawn(ServerLevel level, WorkspaceLayout.Region region) {
+        return findSafeSpawn(level, region).orElse(null);
+    }
+
+    public boolean isSafeSpawn(ServerLevel level, WorkspaceLayout.Region region, BlockPos pos) {
+        requireServerThread();
+        Objects.requireNonNull(level, "level");
+        Objects.requireNonNull(region, "region");
+        Objects.requireNonNull(pos, "pos");
+        if (!region.contains(pos) || !region.contains(pos.above()) || !region.contains(pos.below())) {
+            return false;
+        }
+        return isSafePosition(level, pos);
+    }
+
+    private boolean isSafePosition(ServerLevel level, BlockPos pos) {
+        BlockPos below = pos.below();
+        return level.getBlockState(below).isFaceSturdy(level, below, Direction.UP)
+                && level.getBlockState(pos).isAir()
+                && level.getBlockState(pos.above()).isAir();
+    }
+
+    /**
+     * Places a block directly below a player, restricted to the selected
+     * repository's bounded workspace region.
+     */
+    public BlockPos placeBlockBeneath(ServerPlayer player, Block block) {
+        Objects.requireNonNull(block, "block");
+        return placeBlockBeneath(player, requireActiveRepository(), block.defaultBlockState());
+    }
+
+    public BlockPos placeBlockBeneath(ServerPlayer player, BlockState state) {
+        Objects.requireNonNull(state, "state");
+        return placeBlockBeneath(player, requireActiveRepository(), state);
+    }
+
+    public BlockPos placeBlockBeneath(ServerPlayer player, String repository, Block block) {
+        Objects.requireNonNull(block, "block");
+        return placeBlockBeneath(player, repository, block.defaultBlockState());
+    }
+
+    public BlockPos placeBlockBeneath(
+            ServerPlayer player, String repository, BlockState state
+    ) {
+        requireServerThread();
+        Objects.requireNonNull(player, "player");
+        Objects.requireNonNull(state, "state");
+        String validRepository = requireExistingRepository(repository);
+        WorkspaceLayout.Region region = existingRegion(validRepository);
+        ServerLevel playerLevel = player.level();
+        if (!WorkspaceLayout.WORKSPACE_DIMENSION.equals(playerLevel.dimension())) {
+            throw new IllegalStateException("Player must be in workspace dimension "
+                    + WorkspaceLayout.DIMENSION_ID + " to place a workspace block");
+        }
+        WorkspaceLayout.validateRegion(playerLevel, region);
+        BlockPos playerPos = player.blockPosition();
+        if (!region.contains(playerPos)) {
+            throw new IllegalStateException("Player is outside repository '" + validRepository
+                    + "' workspace region");
+        }
+        BlockPos target = playerPos.below();
+        if (!region.contains(target)) {
+            throw new IllegalStateException("Block beneath player is outside the workspace region");
+        }
+        if (playerLevel.getBlockState(target).equals(state)) {
+            return target;
+        }
+        if (!playerLevel.setBlock(target, state, 3)) {
+            throw new IllegalStateException("Could not place block beneath player at " + target);
+        }
+        return target;
+    }
+
+    /** Alias for {@link #placeBlockBeneath(ServerPlayer, Block)}. */
+    public BlockPos placeBlockBelow(ServerPlayer player, Block block) {
+        return placeBlockBeneath(player, block);
+    }
+
+    /** Alias for {@link #placeBlockBeneath(ServerPlayer, BlockState)}. */
+    public BlockPos placeBlockBelow(ServerPlayer player, BlockState state) {
+        return placeBlockBeneath(player, state);
+    }
+
+    public boolean isInWorkspace(ServerPlayer player, String repository) {
+        Objects.requireNonNull(player, "player");
+        String validRepository = RepoManager.validateRepositoryName(repository);
+        if (!WorkspaceLayout.WORKSPACE_DIMENSION.equals(player.level().dimension())) {
+            return false;
+        }
+        OptionalInt slot = layout.slotIfAssigned(validRepository);
+        return slot.isPresent()
+                && layout.regionForSlot(validRepository, slot.getAsInt()).contains(player.blockPosition());
+    }
+
+    /**
+     * Finds an assigned region without allocating or otherwise changing the
+     * layout.  This compatibility overload has no level from which to check a
+     * dimension; use {@link #regionAt(Level, BlockPos)} for dimension-aware
+     * queries.
+     */
+    public Optional<WorkspaceLayout.Region> regionAt(BlockPos pos) {
+        Objects.requireNonNull(pos, "pos");
+        return layout.regions().stream().filter(region -> region.contains(pos)).findFirst();
+    }
+
+    /** Finds an assigned region only when {@code level} is the workspace dimension. */
+    public Optional<WorkspaceLayout.Region> regionAt(Level level, BlockPos pos) {
+        Objects.requireNonNull(level, "level");
+        Objects.requireNonNull(pos, "pos");
+        if (!WorkspaceLayout.WORKSPACE_DIMENSION.equals(level.dimension())) {
+            return Optional.empty();
+        }
+        return regionAt(pos);
+    }
+
+    public java.util.List<WorkspaceLayout.Region> regions() {
+        return layout.regions();
+    }
+
+    private String requireExistingRepository(String repository) {
+        String validRepository = RepoManager.validateRepositoryName(repository);
+        repositories.openRepository(validRepository);
+        return validRepository;
+    }
+
+    private WorkspaceLayout.Region existingRegion(String repository) {
+        String validRepository = RepoManager.validateRepositoryName(repository);
+        OptionalInt slot = layout.slotIfAssigned(validRepository);
+        if (slot.isEmpty()) {
+            throw new IllegalStateException("Repository '" + validRepository
+                    + "' has not been initialized; initialize its workspace before using it");
+        }
+        return layout.regionForSlot(validRepository, slot.getAsInt());
+    }
+
+    private void requireServerThread() {
+        if (!server.isSameThread()) {
+            throw new IllegalStateException("Workspace operations must happen on the server thread");
+        }
+    }
+}

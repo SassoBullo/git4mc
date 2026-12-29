@@ -1,29 +1,44 @@
 # Architecture
 
-## Target
+## Runtime
 
 - Minecraft Java Edition **26.3**
-- Fabric Loader **0.20.1**
 - Java **25**
-- Server-side mod with mod ID `git4mc`
+- Fabric Loader **0.20.1** and server-side mod ID `git4mc`
+- No system Git installation or client mod is required
 
-## Planned modules
+## Current modules
 
-1. **Repository manager**: creates and stores repositories inside the Minecraft server save.
-2. **Git engine**: uses JGit for commits, history, tags, and checkouts without requiring a system Git installation.
-3. **Build workspace**: presents the active repository as an isolated void build area.
-4. **Commands and chest GUIs**: exposes the same operations through server commands and vanilla inventory screens.
-5. **Local releases**: immutable named snapshots with tags, notes, loading, and schematic export.
-6. **Schematic delivery**: optional HTTP download and an optional small client downloader.
+1. **Commands and chest GUIs**: `Git4McCommands` and `Git4McGui` expose repository, Git, workspace, release, export, HTTP, and block operations.
+2. **Server service**: `Git4McService` connects those interfaces to state in the current server save.
+3. **Repository manager**: `RepoManager` and `SnapshotStore` use embedded JGit for commits, history, tags, status, and checkouts.
+4. **Workspaces**: `WorkspaceManager` and `WorkspaceLayout` assign persistent regions in one shared `git4mc:workspace` dimension.
+5. **Snapshots**: `BuildSnapshot` captures and restores sparse vanilla structure-template NBT.
+6. **Delivery**: exports are written as `.nbt` files and can optionally be served by the read-only HTTP listener.
 
-## Storage decision
+The [subagent guide](agent-guide.md) contains the source-directory map and responsibility boundaries. The [task index](../tasks/README.md) tracks the separately assignable snapshot, transaction, HTTP, test, runtime, and publication work items; all tasks (01–15) are complete, and task 15 performed the final review and publication.
 
-Repository data will be stored under the server save, not in the mod jar or in a client folder. The exact on-disk layout will be documented here when implemented.
+## Save-backed storage
 
-## Isolation decision
+The typical layout below `<world>/data/git4mc/` is:
 
-The preferred result is a separate void workspace for each repository. A single active void workspace with repository switching is an acceptable first implementation; a dedicated dimension per repository can follow.
+```text
+http.properties                 persisted HTTP configuration
+repositories/
+  .git4mc/
+    active-repository          selected repository
+    workspace-layout.tsv       stable repository-to-region assignments
+  <repo>/
+    .git/                      JGit metadata and local release tags
+    build.snapshot             working-tree vanilla structure NBT
+schematics/
+  <repo>-<revision>-<hash>.nbt   exported structure templates
+```
 
-## Security
+Optional files and directories are created on first use. Repository data, releases, snapshots, exports, and configuration survive restarts and are not stored in the mod jar or a client folder.
 
-SSH private keys and GitHub credentials must never be committed or included in the wiki. The development SSH key is stored outside the repository in `/workspace/git4mc-secrets`.
+Each repository occupies a stable, non-overlapping **64 × 256 × 64** region in the shared workspace dimension; separate dimensions per repository are not used. The bundled dimension data requires `min_y=0` and `height=256`.
+
+## Snapshots and security
+
+Repository snapshots use sparse vanilla structure data rather than full chunk copies: only exact vanilla-air records are omitted, so cave air, void air, and modded air-like states are retained. Schematic exports use a separate dense format path with their own size quotas (see [Releases and schematics](releases-schematics.md)). Restore validates the incoming snapshot and preflights entity UUIDs and cross-boundary rider trees before any destructive write; players are excluded from snapshots and destructive operations relocate them before clearing. Commands and sensitive GUI actions require operator level 2. HTTP is disabled by default; the listener is loopback-only (`127.0.0.1`) and enforced in configuration and at bind time.

@@ -4,7 +4,7 @@
 
 ## Documentation
 
-The project wiki is in [`wiki/`](wiki/README.md).
+The project wiki is in [`wiki/`](wiki/README.md). Future coding agents can start with the [subagent guide](wiki/agent-guide.md) and [task index](tasks/README.md).
 
 ## Development setup
 

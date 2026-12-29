@@ -17,6 +17,9 @@ public final class Git4Mc implements ModInitializer {
         CommandRegistrationCallback.EVENT.register((dispatcher, buildContext, selection) ->
                 Git4McCommands.register(dispatcher, buildContext));
         Git4McTextInput.register();
+        // Task 27: keep the runtime per-player selection in sync with each
+        // player's dimension lifecycle (join, respawn, teleport, disconnect).
+        PlayerSelectionSync.register();
 
         ServerPlayConnectionEvents.DISCONNECT.register((handler, server) ->
                 Git4McTextInput.cancel(handler.player));

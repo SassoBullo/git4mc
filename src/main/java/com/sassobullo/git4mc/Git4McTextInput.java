@@ -20,8 +20,17 @@ import java.util.function.Consumer;
  * commit message, release notes, or a custom block id, it closes the menu and
  * asks for one chat message. {@link #allowChat} consumes that message only while
  * a prompt is pending; all other chat is left to vanilla.</p>
+ *
+ * <p>Every prompt displays {@code '-'} as its cancellation token. The word
+ * {@code cancel} remains accepted, case-insensitively, as a hidden compatibility
+ * token so older prompts and habits keep working.</p>
  */
 public final class Git4McTextInput {
+    /** The cancellation token displayed in every prompt hint. */
+    static final String CANCEL_TOKEN = "-";
+    /** Hidden compatibility token, retained so pre-task-22 prompts keep working. */
+    private static final String COMPATIBILITY_CANCEL_TOKEN = "cancel";
+
     private static final Map<UUID, Pending> PENDING = new ConcurrentHashMap<>();
 
     private Git4McTextInput() {
@@ -41,7 +50,8 @@ public final class Git4McTextInput {
         PENDING.put(player.getUUID(), new Pending(prompt, callback));
         player.sendSystemMessage(Component.literal(prompt).withStyle(ChatFormatting.YELLOW));
         player.sendSystemMessage(Component.literal(
-                "Type your answer in chat, or 'cancel' to cancel.").withStyle(ChatFormatting.GRAY));
+                "Type your answer in chat, or '" + CANCEL_TOKEN + "' to cancel.")
+                .withStyle(ChatFormatting.GRAY));
     }
 
     /**
@@ -58,14 +68,15 @@ public final class Git4McTextInput {
         String text = message.signedBody() == null
                 ? message.unsignedContent().getString()
                 : message.signedBody().content();
-        if (text.equalsIgnoreCase("cancel")) {
+        if (isCancelToken(text)) {
             PENDING.remove(player.getUUID());
             player.sendSystemMessage(Component.literal("git4mc input cancelled.")
                     .withStyle(ChatFormatting.GRAY));
             return false;
         }
         if (text.isBlank()) {
-            player.sendSystemMessage(Component.literal("Please enter a non-empty answer or 'cancel'.")
+            player.sendSystemMessage(Component.literal(
+                    "Please enter a non-empty answer or '" + CANCEL_TOKEN + "' to cancel.")
                     .withStyle(ChatFormatting.RED));
             return false;
         }
@@ -78,6 +89,16 @@ public final class Git4McTextInput {
                     .withStyle(ChatFormatting.RED));
         }
         return false;
+    }
+
+    /**
+     * Returns whether {@code text} cancels a pending prompt. The displayed
+     * token is {@code '-'}; the word {@code cancel} is still accepted,
+     * case-insensitively, as a hidden compatibility token.
+     */
+    static boolean isCancelToken(String text) {
+        return text.equals(CANCEL_TOKEN)
+                || text.equalsIgnoreCase(COMPATIBILITY_CANCEL_TOKEN);
     }
 
     /** Cancels a prompt when its player disconnects. */

@@ -23,6 +23,7 @@ import net.minecraft.commands.arguments.blocks.BlockStateArgument;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 
 import java.net.URI;
@@ -46,13 +47,24 @@ import java.util.function.Consumer;
  * on the server thread and gives commands and chest menus the same service instance.</p>
  */
 public final class Git4McCommands {
+    /** The canonical command root name. */
+    static final String COMMAND_NAME = "git4mc";
+    /** The complete alias root name (task 21). {@code /g} is deliberately not registered. */
+    static final String ALIAS_NAME = "g4m";
+
     private static final Map<MinecraftServer, Git4McService> SERVICES = new HashMap<>();
 
     private Git4McCommands() {
     }
 
     /**
-     * Registers the {@code /git4mc} command tree.
+     * Registers the {@code /git4mc} command tree and its complete alias
+     * {@code /g4m} (task 21). Both roots are built by the same
+     * {@link #commandTree(String, CommandBuildContext)} factory, so every
+     * subcommand, suggestion supplier, permission requirement, and the
+     * bare-root GUI behavior is shared between the two names. Each root
+     * receives a freshly built tree: Brigadier builders track their parent
+     * node, so a single builder instance must never be attached twice.
      *
      * @param dispatcher dispatcher supplied by CommandRegistrationCallback
      * @param buildContext context supplied by CommandRegistrationCallback, used for block parsing
@@ -63,9 +75,21 @@ public final class Git4McCommands {
         Objects.requireNonNull(dispatcher, "dispatcher");
         Objects.requireNonNull(buildContext, "buildContext");
 
-        LiteralArgumentBuilder<CommandSourceStack> root = Commands.literal("git4mc")
+        dispatcher.register(commandTree(COMMAND_NAME, buildContext));
+        dispatcher.register(commandTree(ALIAS_NAME, buildContext));
+    }
+
+    /**
+     * Builds the full git4mc command tree for one root name. All command
+     * bodies are the same static methods for every root, so the alias and
+     * the canonical name cannot drift apart.
+     */
+    private static LiteralArgumentBuilder<CommandSourceStack> commandTree(
+            String rootName, CommandBuildContext buildContext
+    ) {
+        LiteralArgumentBuilder<CommandSourceStack> root = Commands.literal(rootName)
                 .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
-                .executes(Git4McCommands::help);
+                .executes(context -> rootCommand(context, buildContext));
 
         root.then(Commands.literal("help").executes(Git4McCommands::help));
         root.then(Commands.literal("repositories")
@@ -104,9 +128,15 @@ public final class Git4McCommands {
                 .executes(context -> run(context, Git4McCommands::promptForCommit));
         commit.then(Commands.argument("message", StringArgumentType.greedyString())
                 .executes(context -> run(context, c -> {
-                    CommitInfo result = service(c).commitActive(stringArgument(c, "message"));
+                    Git4McService service = service(c);
+                    // Task 29: players act on their own repository (dimension
+                    // or selection); console and other non-player sources keep
+                    // the server-global active repository.
+                    String repository = resolveRepository(c, service);
+                    CommitInfo result = commitRepository(
+                            service, repository, stringArgument(c, "message"));
                     success(c.getSource(), "Committed " + shortId(result.id()) + " in '"
-                            + service(c).workspaceManager().requireActiveRepository() + "'.");
+                            + repository + "'.");
                 })));
         root.then(commit);
 
@@ -114,10 +144,12 @@ public final class Git4McCommands {
                 .then(Commands.argument("ref", StringArgumentType.greedyString())
                         .suggests(Git4McCommands::suggestReferences)
                         .executes(context -> run(context, c -> {
+                            Git4McService service = service(c);
+                            String repository = resolveRepository(c, service);
                             String ref = stringArgument(c, "ref");
-                            CommitInfo result = service(c).checkoutActive(ref);
+                            CommitInfo result = service.checkoutRepository(repository, ref);
                             success(c.getSource(), "Checked out " + shortId(result.id())
-                                    + " and restored the active workspace.");
+                                    + " and restored the '" + repository + "' workspace.");
                         }))));
 
         LiteralArgumentBuilder<CommandSourceStack> release = Commands.literal("release")
@@ -126,14 +158,15 @@ public final class Git4McCommands {
         root.then(release);
 
         root.then(Commands.literal("releases")
-                .executes(context -> run(context, c -> listReleases(c, activeRepository(service(c))))));
+                .executes(context -> run(context, c -> listReleases(c, resolveRepository(c, service(c))))));
         LiteralArgumentBuilder<CommandSourceStack> loadRelease = Commands.literal("load-release")
                 .then(Commands.argument("name", StringArgumentType.string())
                         .suggests(Git4McCommands::suggestActiveReleases)
                         .executes(context -> run(context, c -> {
-                            String repository = activeRepository(service(c));
+                            Git4McService service = service(c);
+                            String repository = resolveRepository(c, service);
                             String name = stringArgument(c, "name");
-                            service(c).loadRelease(repository, name);
+                            service.loadRelease(repository, name);
                             success(c.getSource(), "Loaded release '" + name + "' into '"
                                     + repository + "'.");
                         })))
@@ -163,8 +196,7 @@ public final class Git4McCommands {
         LiteralArgumentBuilder<CommandSourceStack> export = Commands.literal("export-schematic")
                 .executes(context -> run(context, c -> {
                     Git4McService service = service(c);
-                    exportSchematic(c.getSource(), service,
-                            service.workspaceManager().requireActiveRepository(), "");
+                    exportSchematic(c.getSource(), service, resolveRepository(c, service), "");
                 }))
                 .then(exportRepository);
         root.then(export);
@@ -173,9 +205,10 @@ public final class Git4McCommands {
                 .then(Commands.argument("name", StringArgumentType.string())
                         .suggests(Git4McCommands::suggestActiveReleases)
                         .executes(context -> run(context, c -> {
-                            String repository = activeRepository(service(c));
+                            Git4McService service = service(c);
+                            String repository = resolveRepository(c, service);
                             String name = stringArgument(c, "name");
-                            exportRelease(c.getSource(), service(c), repository, name);
+                            exportRelease(c.getSource(), service, repository, name);
                         })))
                 .then(repositoryArgument()
                         .then(Commands.argument("name", StringArgumentType.string())
@@ -206,13 +239,17 @@ public final class Git4McCommands {
                 .then(Commands.argument("block", BlockStateArgument.block(buildContext))
                         .executes(context -> run(context, c -> {
                             ServerPlayer player = c.getSource().getPlayerOrException();
+                            Git4McService service = service(c);
+                            // Task 29: block placement is a player-only content
+                            // operation on the player's own repository.
+                            String repository = resolvePlayerRepository(player, service);
                             BlockInput block = BlockStateArgument.getBlock(c, "block");
-                            BlockPos position = service(c).workspaceManager().placeBlockBeneath(
-                                    player, block.getState());
+                            BlockPos position = service.workspaceManager().placeBlockBeneath(
+                                    player, repository, block.getState());
                             success(c.getSource(), "Placed block beneath you at " + format(position) + ".");
                         }))));
 
-        dispatcher.register(root);
+        return root;
     }
 
     /** Returns the service associated with a server, creating it on first use. */
@@ -258,7 +295,8 @@ public final class Git4McCommands {
 
     /** Sends the command help to any command source. */
     public static void sendHelp(CommandSourceStack source) {
-        source.sendSystemMessage(Component.literal("git4mc commands (operator level 2+):")
+        source.sendSystemMessage(Component.literal(
+                "git4mc commands (operator level 2+); /g4m is a complete alias:")
                 .withStyle(ChatFormatting.GOLD));
         String[] lines = {
                 "/git4mc help | gui",
@@ -276,9 +314,35 @@ public final class Git4McCommands {
         for (String line : lines) {
             source.sendSystemMessage(Component.literal(line).withStyle(ChatFormatting.GRAY));
         }
+        // Task 29: document the player/console resolution split so the
+        // per-player routing and the console default are discoverable.
+        source.sendSystemMessage(Component.literal(
+                "Players: commands act on the repository you are in or selected;"
+                + " select/use teleports only you.").withStyle(ChatFormatting.DARK_GRAY));
+        source.sendSystemMessage(Component.literal(
+                "Console: pass <repo> or rely on the server default set by select;"
+                + " console never uses a player's selection.")
+                .withStyle(ChatFormatting.DARK_GRAY));
     }
 
     private static int help(CommandContext<CommandSourceStack> context) {
+        sendHelp(context.getSource());
+        return 1;
+    }
+
+    /**
+     * Bare {@code /git4mc} or {@code /g4m}: a player source opens the GUI
+     * entry point — inside an assigned pool repository dimension that is the
+     * repository's workspace menu, otherwise the main menu (task 29); every
+     * other source (console, command blocks) receives the command help
+     * instead of a player-only error.
+     */
+    private static int rootCommand(
+            CommandContext<CommandSourceStack> context, CommandBuildContext buildContext
+    ) throws CommandSyntaxException {
+        if (context.getSource().isPlayer()) {
+            return openGui(context, buildContext);
+        }
         sendHelp(context.getSource());
         return 1;
     }
@@ -287,14 +351,18 @@ public final class Git4McCommands {
             CommandContext<CommandSourceStack> context, CommandBuildContext buildContext
     ) throws CommandSyntaxException {
         ServerPlayer player = context.getSource().getPlayerOrException();
-        Git4McGui.openMainMenu(player, service(context), buildContext);
+        // Task 29: the bare root, gui, and menu subcommands share one entry
+        // point, so both command names route identically for players.
+        Git4McGui.openRootMenu(player, service(context), buildContext);
         return 1;
     }
 
     private static LiteralArgumentBuilder<CommandSourceStack> statusCommand(String name) {
         return Commands.literal(name).executes(context -> run(context, c -> {
             Git4McService service = service(c);
-            String repository = activeRepository(service);
+            // Task 29: players see their own repository; other sources keep
+            // the server-global active repository.
+            String repository = resolveRepository(c, service);
             StatusInfo status = service.status(repository);
             success(c.getSource(), "Active repository: " + repository + " | " + statusText(status));
         }));
@@ -303,7 +371,7 @@ public final class Git4McCommands {
     private static LiteralArgumentBuilder<CommandSourceStack> historyCommand(String name) {
         return Commands.literal(name).executes(context -> run(context, c -> {
             Git4McService service = service(c);
-            String repository = activeRepository(service);
+            String repository = resolveRepository(c, service);
             List<CommitInfo> commits = service.log(repository);
             if (commits.isEmpty()) {
                 success(c.getSource(), "Repository '" + repository + "' has no commits.");
@@ -318,15 +386,31 @@ public final class Git4McCommands {
         }));
     }
 
+    /**
+     * Task 29: {@code select}/{@code use} routing.  A player source is
+     * per-player: the repository is selected for the requesting player only
+     * and only that player teleports (task 28 API); the server-global active
+     * repository is left untouched.  Every other source — the console above
+     * all — never consumes a player's selection and keeps the server-global
+     * behavior: the explicit repository becomes the new server default.
+     */
     private static void selectRepository(CommandContext<CommandSourceStack> context) {
         String repository = stringArgument(context, "repo");
-        service(context).workspaceManager().selectWorkspace(repository);
-        success(context.getSource(), "Selected repository '" + repository + "'.");
+        Git4McService service = service(context);
+        ServerPlayer player = playerOf(context.getSource());
+        if (player != null) {
+            service.selectAndTeleport(player, repository);
+            success(context.getSource(), "Selected repository '" + repository
+                    + "' and teleported to its workspace.");
+        } else {
+            service.workspaceManager().selectWorkspace(repository);
+            success(context.getSource(), "Selected repository '" + repository + "'.");
+        }
     }
 
     private static void createRelease(CommandContext<CommandSourceStack> context, String notes) {
         Git4McService service = service(context);
-        String repository = activeRepository(service);
+        String repository = resolveRepository(context, service);
         String name = stringArgument(context, "name");
         ReleaseInfo result = service.createRelease(repository, name, notes);
         success(context.getSource(), "Created release '" + result.name() + "' at "
@@ -337,11 +421,11 @@ public final class Git4McCommands {
             throws CommandSyntaxException {
         ServerPlayer player = context.getSource().getPlayerOrException();
         Git4McService service = service(context);
-        String repository = activeRepository(service);
+        String repository = resolvePlayerRepository(player, service);
         requestInput(player, service, "Release name for '" + repository + "'", name -> {
             String releaseName = name.trim();
-            requestInput(player, service, "Release notes ('-' for no notes)", notes -> {
-                String releaseNotes = notes.equals("-") ? "" : notes;
+            requestInput(player, service, "Release notes ('none' for no notes)", notes -> {
+                String releaseNotes = notes.equalsIgnoreCase("none") ? "" : notes;
                 ReleaseInfo result = service.createRelease(repository, releaseName, releaseNotes);
                 success(player, "Created release '" + result.name() + "' at "
                         + shortId(result.commitId()) + " in '" + repository + "'.");
@@ -356,11 +440,28 @@ public final class Git4McCommands {
             return;
         }
         success(context.getSource(), "Repositories:");
-        String active = service(context).workspaceManager().activeRepository();
+        // Task 29: the marker follows the same resolution as the commands —
+        // the player's own repository for player sources (no marker when the
+        // player has none), the server-global active repository otherwise.
+        String marked = markedRepository(context);
         for (RepoInfo repository : repositories) {
             context.getSource().sendSystemMessage(Component.literal(
-                    (repository.name().equals(active) ? "* " : "  ") + repository.name())
-                    .withStyle(repository.name().equals(active) ? ChatFormatting.GREEN : ChatFormatting.GRAY));
+                    (repository.name().equals(marked) ? "* " : "  ") + repository.name())
+                    .withStyle(repository.name().equals(marked) ? ChatFormatting.GREEN : ChatFormatting.GRAY));
+        }
+    }
+
+    /**
+     * The repository-list marker for a source: the resolved repository, or
+     * {@code null} when the source has no resolvable repository (a player
+     * without a selection simply gets no marker; the list itself never
+     * fails because of a missing resolution).
+     */
+    private static String markedRepository(CommandContext<CommandSourceStack> context) {
+        try {
+            return resolveRepository(context, service(context));
+        } catch (RuntimeException e) {
+            return null;
         }
     }
 
@@ -428,7 +529,9 @@ public final class Git4McCommands {
             throws CommandSyntaxException {
         ServerPlayer player = context.getSource().getPlayerOrException();
         Git4McService service = service(context);
-        String repository = activeRepository(service);
+        // Task 29: the prompt form is player-only, so it always resolves the
+        // player's own repository (dimension or selection).
+        String repository = resolvePlayerRepository(player, service);
         requestInput(player, service, "Commit message for '" + repository + "'", message -> {
             CommitInfo result = commitRepository(service, repository, message);
             success(player, "Committed " + shortId(result.id()) + " in '" + repository + "'.");
@@ -486,6 +589,9 @@ public final class Git4McCommands {
             CommandContext<CommandSourceStack> context, SuggestionsBuilder builder
     ) {
         String repository = stringArgumentOrActive(context, "repo");
+        if (repository == null) {
+            return builder.buildFuture();
+        }
         for (ReleaseInfo release : service(context).listReleases(repository)) {
             builder.suggest(release.name());
         }
@@ -495,7 +601,17 @@ public final class Git4McCommands {
     private static CompletableFuture<Suggestions> suggestActiveReleases(
             CommandContext<CommandSourceStack> context, SuggestionsBuilder builder
     ) {
-        for (ReleaseInfo release : service(context).listReleases(activeRepository(service(context)))) {
+        Git4McService service = service(context);
+        // Task 29: completion follows the same per-player resolution as the
+        // command itself; a source without a resolvable repository simply
+        // gets no suggestions instead of a failing completion.
+        String repository;
+        try {
+            repository = resolveRepository(context, service);
+        } catch (RuntimeException e) {
+            return builder.buildFuture();
+        }
+        for (ReleaseInfo release : service.listReleases(repository)) {
             builder.suggest(release.name());
         }
         return builder.buildFuture();
@@ -505,6 +621,9 @@ public final class Git4McCommands {
             CommandContext<CommandSourceStack> context, SuggestionsBuilder builder
     ) {
         String repository = stringArgumentOrActive(context, "repo");
+        if (repository == null) {
+            return builder.buildFuture();
+        }
         Git4McService service = service(context);
         Set<String> suggestions = new LinkedHashSet<>();
         for (CommitInfo commit : service.log(repository)) {
@@ -517,18 +636,91 @@ public final class Git4McCommands {
         return builder.buildFuture();
     }
 
+    /**
+     * The explicit {@code name} argument when present, otherwise the task
+     * 29 resolution for this source (the player's own repository or the
+     * server-global active repository), or {@code null} when neither
+     * resolves — completion then simply offers nothing.
+     */
     private static String stringArgumentOrActive(
             CommandContext<CommandSourceStack> context, String name
     ) {
         try {
             return context.getArgument(name, String.class);
         } catch (IllegalArgumentException ignored) {
-            return activeRepository(service(context));
+            try {
+                return resolveRepository(context, service(context));
+            } catch (RuntimeException e) {
+                return null;
+            }
         }
     }
 
     private static String stringArgument(CommandContext<CommandSourceStack> context, String name) {
         return StringArgumentType.getString(context, name);
+    }
+
+    /**
+     * Task 29: the repository a repository-scoped command acts on for this
+     * source.
+     *
+     * <p>A player source resolves in the required order: an explicit
+     * repository argument (supplied by the command itself; commands with one
+     * never reach this helper) &rarr; the player's current pool repository
+     * dimension &rarr; the player's runtime selection
+     * ({@link PlayerSelectionSync#selection()}) &rarr; an explicit
+     * &ldquo;no repository selected&rdquo; error.  A non-player source — the
+     * console, command blocks, and the server — never consumes any player's
+     * selection: it keeps the explicit-argument or server-global active
+     * repository behavior documented for console compatibility.</p>
+     */
+    static String resolveRepository(CommandContext<CommandSourceStack> context, Git4McService service) {
+        ServerPlayer player = playerOf(context.getSource());
+        if (player != null) {
+            return resolvePlayerRepository(player, service);
+        }
+        return activeRepository(service);
+    }
+
+    /**
+     * Task 29: the player repository resolution without an explicit argument:
+     * the current pool repository dimension first (the up-to-the-moment
+     * location, reusing task 27's exact-match rule so routing and the
+     * selection sync never disagree), then the runtime per-player selection,
+     * then the explicit &ldquo;no repository selected&rdquo; error.
+     */
+    static String resolvePlayerRepository(ServerPlayer player, Git4McService service) {
+        Optional<String> inDimension = repositoryInPoolDimension(player, service);
+        if (inDimension.isPresent()) {
+            return inDimension.get();
+        }
+        return PlayerSelectionSync.selection().repositoryFor(player.getUUID())
+                .orElseThrow(() -> new IllegalStateException(
+                        "No repository selected: stand inside a repository workspace"
+                        + " or select one with /git4mc select <repo>"));
+    }
+
+    /**
+     * Task 29: the repository assigned to the player's current dimension, or
+     * empty when the player is not inside an assigned pool dimension (the
+     * overworld, the legacy shared workspace, an unassigned pool dimension,
+     * or an unknown dimension match nothing).
+     */
+    static Optional<String> repositoryInPoolDimension(ServerPlayer player, Git4McService service) {
+        ServerLevel level = player.level();
+        if (level == null) {
+            return Optional.empty();
+        }
+        return PlayerSelectionSync.resolveRepository(
+                level.dimension().identifier(), service.dimensionMetadata().entries());
+    }
+
+    /** The player entity behind a player source, or {@code null} for every other source. */
+    private static ServerPlayer playerOf(CommandSourceStack source) {
+        if (source == null || !source.isPlayer()) {
+            return null;
+        }
+        return source.getEntity() instanceof ServerPlayer player ? player : null;
     }
 
     private static String activeRepository(Git4McService service) {

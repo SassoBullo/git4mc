@@ -7,8 +7,10 @@ import com.sassobullo.git4mc.repo.RepoManager;
 import com.sassobullo.git4mc.repo.ReleaseInfo;
 import com.sassobullo.git4mc.repo.StatusInfo;
 import com.sassobullo.git4mc.workspace.BuildSnapshot;
+import com.sassobullo.git4mc.workspace.DimensionMetadata;
 import com.sassobullo.git4mc.workspace.WorkspaceManager;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.storage.LevelResource;
 
 import java.io.IOException;
@@ -42,6 +44,7 @@ public final class Git4McService implements AutoCloseable {
     private final Path stateDirectory;
     private final RepoManager repositories;
     private final WorkspaceManager workspaces;
+    private final DimensionMetadata dimensionMetadata;
     private final Path exportDirectory;
     private final Path httpConfigFile;
 
@@ -53,7 +56,14 @@ public final class Git4McService implements AutoCloseable {
         this.stateDirectory = server.getWorldPath(LevelResource.DATA)
                 .resolve(STATE_DIRECTORY).toAbsolutePath().normalize();
         this.repositories = new RepoManager(stateDirectory.resolve("repositories"));
-        this.workspaces = new WorkspaceManager(server, repositories);
+        // Task 18's metadata model, wired in by task 24 for the per-repository
+        // display icon.  Like the other state it lives below data/git4mc/ and
+        // never touches a world; malformed state fails explicitly here instead
+        // of silently resetting the metadata.  Built before the workspace
+        // manager because task 28's per-player select/teleport API consumes
+        // it through the manager's constructor.
+        this.dimensionMetadata = DimensionMetadata.forStateDirectory(stateDirectory);
+        this.workspaces = new WorkspaceManager(server, repositories, dimensionMetadata);
         this.exportDirectory = stateDirectory.resolve("schematics");
         this.httpConfigFile = stateDirectory.resolve(HTTP_CONFIG_FILE);
         this.httpConfig = loadHttpConfig();
@@ -89,8 +99,60 @@ public final class Git4McService implements AutoCloseable {
         return workspaces;
     }
 
+    /**
+     * Task 28: per-player repository selection and teleport through the
+     * dimension pool — selecting {@code repository} affects only {@code
+     * player} (selection and teleport target that player's UUID alone) and
+     * fails explicitly without leaving selection and location inconsistent.
+     * See {@link WorkspaceManager#selectAndTeleport} for the full contract;
+     * task 29 wires commands and GUIs to this method.
+     */
+    public void selectAndTeleport(ServerPlayer player, String repository) {
+        workspaces.selectAndTeleport(player, repository);
+    }
+
+    /**
+     * Task 28: the defined no-selection destination — sends {@code player} to
+     * the overworld/display dimension at the border-adjusted respawn position
+     * and ends with the player's selection cleared.  See
+     * {@link WorkspaceManager#teleportToDefaultDestination}.
+     */
+    public void teleportToDefaultDestination(ServerPlayer player) {
+        workspaces.teleportToDefaultDestination(player);
+    }
+
     public Path stateDirectory() {
         return stateDirectory;
+    }
+
+    /** Returns the save-backed dimension metadata store (task 18 model). */
+    public DimensionMetadata dimensionMetadata() {
+        return dimensionMetadata;
+    }
+
+    /**
+     * Returns the persisted display-icon block identifier for a repository,
+     * or empty when the repository uses the default chest representation
+     * (task 24).  The identifier is resolved to an item by the GUI, which
+     * falls back to the default for unresolvable values.
+     */
+    public Optional<String> repositoryIcon(String repository) {
+        return dimensionMetadata.entryIfPresent(repository)
+                .map(DimensionMetadata.Entry::icon);
+    }
+
+    /**
+     * Persists {@code blockIdentifier} as the repository's display icon.
+     * Callers must validate the identifier against the block registry first;
+     * the metadata store enforces only basic storage constraints.
+     */
+    public void setRepositoryIcon(String repository, String blockIdentifier) {
+        dimensionMetadata.setIcon(repository, blockIdentifier);
+    }
+
+    /** Resets the repository's display icon to the default representation. */
+    public void clearRepositoryIcon(String repository) {
+        dimensionMetadata.clearIcon(repository);
     }
 
     public Path exportDirectory() {

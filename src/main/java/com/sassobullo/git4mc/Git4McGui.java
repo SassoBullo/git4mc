@@ -15,11 +15,14 @@ import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.blocks.BlockInput;
 import net.minecraft.commands.arguments.blocks.BlockStateArgument;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.ItemLike;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 
@@ -49,23 +52,50 @@ public final class Git4McGui {
     private Git4McGui() {
     }
 
+    /**
+     * Task 29: the bare-root and {@code gui}/{@code menu} entry point. A
+     * player inside an assigned pool repository dimension opens that
+     * repository's workspace menu directly; every other player sees the main
+     * menu. Both command names route through this one method, so their
+     * player behavior is identical.
+     */
+    public static void openRootMenu(
+            ServerPlayer player, Git4McService service, CommandBuildContext buildContext
+    ) {
+        Optional<String> repository = Git4McCommands.repositoryInPoolDimension(player, service);
+        if (repository.isPresent()) {
+            openWorkspace(player, service, buildContext, repository.get());
+        } else {
+            openMainMenu(player, service, buildContext);
+        }
+    }
+
     /** Opens the main menu using the player's server and registry context. */
     public static void openMainMenu(ServerPlayer player) {
         openMainMenu(player, Git4McCommands.service(player), validationContext(player));
     }
 
-    /** Opens the main menu using an existing service and command context. */
+    /**
+     * Opens the main menu using an existing service and command context.
+     *
+     * <p>Task 29: the main menu acts on the player's own repository — the
+     * current pool repository dimension first, then the runtime selection —
+     * never on the server-global active repository. A player without either
+     * sees the empty create/select menu. Repository actions re-resolve when
+     * clicked, so a menu left open across a dimension change follows the
+     * player's new location.</p>
+     */
     public static void openMainMenu(
             ServerPlayer player, Git4McService service, CommandBuildContext buildContext
     ) {
         Objects.requireNonNull(service, "service");
         Objects.requireNonNull(buildContext, "buildContext");
-        String active = service.workspaceManager().activeRepository();
-        if (active == null) {
+        Optional<String> repository = playerRepository(player, service);
+        if (repository.isEmpty()) {
             openEmptyMainMenu(player, service, buildContext);
             return;
         }
-        String activeName = active;
+        String activeName = repository.get();
         openMenu(player, service, "Git4MC", 3, menu -> {
             action(menu, 10, item(Items.CHEST, "Repositories",
                     "List, create, and select repositories"), service,
@@ -79,31 +109,38 @@ public final class Git4McGui {
             action(menu, 13, item(Items.EMERALD, "Active: " + activeName,
                     "Click to view workspace status"), service,
                     p -> {
-                        String repository = service.workspaceManager().requireActiveRepository();
-                        sendStatus(p, service, repository);
-                        openWorkspace(p, service, buildContext, repository);
+                        String resolved = Git4McCommands.resolvePlayerRepository(p, service);
+                        sendStatus(p, service, resolved);
+                        openWorkspace(p, service, buildContext, resolved);
                     });
             action(menu, 14, item(Items.BOOK, "Commit history",
                     "Browse and checkout commits"), service,
-                    p -> openHistory(p, service, buildContext, activeRepository(service)));
+                    p -> openHistory(p, service, buildContext,
+                            Git4McCommands.resolvePlayerRepository(p, service)));
             action(menu, 15, item(Items.FIREWORK_ROCKET, "Releases",
                     "List and load local releases"), service,
-                    p -> openReleases(p, service, buildContext, activeRepository(service)));
+                    p -> openReleases(p, service, buildContext,
+                            Git4McCommands.resolvePlayerRepository(p, service)));
             action(menu, 16, item(Items.ANVIL, "Commit workspace",
                     "Enter a commit message in chat"), service,
-                    p -> promptCommit(p, service, buildContext, activeRepository(service)));
+                    p -> promptCommit(p, service, buildContext,
+                            Git4McCommands.resolvePlayerRepository(p, service)));
             action(menu, 19, item(Items.REDSTONE, "Checkout ref",
                     "Enter a commit, branch, tag, or revision"), service,
-                    p -> promptCheckout(p, service, buildContext, activeRepository(service)));
+                    p -> promptCheckout(p, service, buildContext,
+                            Git4McCommands.resolvePlayerRepository(p, service)));
             action(menu, 20, item(Items.KNOWLEDGE_BOOK, "Create release",
                     "Enter a release name and notes in chat"), service,
-                    p -> promptRelease(p, service, buildContext, activeRepository(service)));
+                    p -> promptRelease(p, service, buildContext,
+                            Git4McCommands.resolvePlayerRepository(p, service)));
             action(menu, 21, item(Items.STRUCTURE_BLOCK, "Schematic export",
                     "Export the workspace, a commit, or a release"), service,
-                    p -> openSchematics(p, service, buildContext, activeRepository(service)));
+                    p -> openSchematics(p, service, buildContext,
+                            Git4McCommands.resolvePlayerRepository(p, service)));
             action(menu, 22, item(Items.GRASS_BLOCK, "Place block beneath player",
                     "Choose a block or enter a block state"), service,
-                    p -> openBlocks(p, service, buildContext, activeRepository(service)));
+                    p -> openBlocks(p, service, buildContext,
+                            Git4McCommands.resolvePlayerRepository(p, service)));
             action(menu, 23, item(Items.COMPASS, "Schematic HTTP",
                     "Enable, disable, or inspect the listener"), service,
                     p -> openHttp(p, service, buildContext));
@@ -111,6 +148,20 @@ public final class Git4McGui {
                     "Show /git4mc command help in chat"), service,
                     p -> Git4McCommands.sendHelp(p.createCommandSourceStack()));
         });
+    }
+
+    /**
+     * Task 29: the player's repository for menu display and click-time
+     * actions — the current pool repository dimension first, then the
+     * runtime selection; empty when the player has neither (the menu then
+     * offers the empty create/select state).
+     */
+    private static Optional<String> playerRepository(ServerPlayer player, Git4McService service) {
+        Optional<String> inDimension = Git4McCommands.repositoryInPoolDimension(player, service);
+        if (inDimension.isPresent()) {
+            return inDimension;
+        }
+        return PlayerSelectionSync.selection().repositoryFor(player.getUUID());
     }
 
     private static void openEmptyMainMenu(
@@ -147,11 +198,16 @@ public final class Git4McGui {
             entries.add(new Entry(item(Items.WRITABLE_BOOK, "Create repository",
                     "Enter a repository name in chat"), p -> promptRepository(p, service, buildContext)));
             for (RepoInfo repository : service.listRepositories()) {
-                entries.add(new Entry(item(Items.CHEST, repository.name(),
+                entries.add(new Entry(item(repositoryIconItem(service, buildContext, repository.name()),
+                        repository.name(),
                         "Click to select this workspace",
                         "Directory: " + repository.directory().getFileName()), p -> {
-                    service.workspaceManager().selectWorkspace(repository.name());
-                    success(p, "Selected repository '" + repository.name() + "'.");
+                    // Task 29: per-player select — only the clicking player
+                    // is selected and teleported (task 28 API); the
+                    // server-global default is left untouched.
+                    service.selectAndTeleport(p, repository.name());
+                    success(p, "Selected repository '" + repository.name()
+                            + "' and teleported to its workspace.");
                     openWorkspace(p, service, buildContext, repository.name());
                 }));
             }
@@ -190,15 +246,29 @@ public final class Git4McGui {
             action(menu, 16, item(Items.STRUCTURE_BLOCK, "Export schematic",
                     "Export workspace, commit, or release snapshots"), service,
                     p -> openSchematics(p, service, buildContext, repository));
+            action(menu, 17, item(Items.LANTERN, "Set repository icon",
+                    "Enter e.g. minecraft:stone to display in the repository list"), service,
+                    p -> promptIcon(p, service, buildContext, repository));
+            action(menu, 18, item(Items.CHEST, "Reset repository icon",
+                    "Restore the default chest icon in the repository list"), service,
+                    p -> {
+                        service.clearRepositoryIcon(repository);
+                        success(p, "Reset the repository icon for '" + repository
+                                + "' to the default chest.");
+                        openWorkspace(p, service, buildContext, repository);
+                    });
             action(menu, 19, item(Items.GRASS_BLOCK, "Place block beneath player",
                     "Restricted to this workspace region"), service,
                     p -> openBlocks(p, service, buildContext, repository));
             action(menu, 20, item(Items.ENDER_PEARL, "Teleport to workspace",
                     "Teleport to a safe position in this region"), service,
                     p -> {
-                        if (!service.workspaceManager().teleportToWorkspace(p, repository)) {
-                            throw new IllegalStateException("No safe workspace destination was found");
-                        }
+                        // Task 29: the per-player API — selecting and
+                        // teleporting only the clicking player into the
+                        // repository's pool dimension (task 28). A failed
+                        // call throws explicitly and leaves the player and
+                        // their selection untouched.
+                        service.selectAndTeleport(p, repository);
                         success(p, "Teleported to repository '" + repository + "'.");
                     });
             action(menu, 21, item(Items.STRUCTURE_VOID, "Export current workspace",
@@ -346,10 +416,9 @@ public final class Git4McGui {
     ) {
         openMenu(player, service, "Blocks: " + repository, 3, menu -> {
             BlockState[] states = {
-                    Blocks.STONE.defaultBlockState(), Blocks.DIRT.defaultBlockState(),
-                    Blocks.GLASS.defaultBlockState(), Blocks.BEDROCK.defaultBlockState(),
-                    Blocks.OAK_PLANKS.defaultBlockState(), Blocks.GLOWSTONE.defaultBlockState(),
-                    Blocks.TERRACOTTA.defaultBlockState(), Blocks.BRICKS.defaultBlockState()
+                    Blocks.BEDROCK.defaultBlockState(), Blocks.GRASS_BLOCK.defaultBlockState(),
+                    Blocks.DIRT.defaultBlockState(), Blocks.STONE.defaultBlockState(),
+                    Blocks.SMOOTH_STONE.defaultBlockState(), Blocks.GLASS.defaultBlockState()
             };
             for (int i = 0; i < states.length; i++) {
                 BlockState state = states[i];
@@ -451,13 +520,55 @@ public final class Git4McGui {
     ) {
         prompt(player, service, "Release name for '" + repository + "'", name -> {
             String releaseName = name.trim();
-            prompt(player, service, "Release notes ('-' for no notes)", notes -> {
-                String releaseNotes = notes.equals("-") ? "" : notes;
+            prompt(player, service, "Release notes ('none' for no notes)", notes -> {
+                String releaseNotes = notes.equalsIgnoreCase("none") ? "" : notes;
                 ReleaseInfo result = service.createRelease(repository, releaseName, releaseNotes);
                 success(player, "Created release '" + result.name() + "' in '" + repository + "'.");
                 openReleases(player, service, buildContext, repository);
             });
         });
+    }
+
+    private static void promptIcon(
+            ServerPlayer player, Git4McService service, CommandBuildContext buildContext, String repository
+    ) {
+        prompt(player, service, "Icon block for '" + repository + "' (e.g. minecraft:stone)", text -> {
+            // Validate against the block registry at this GUI boundary and
+            // persist only the normalized block registry ID: the repository
+            // list renders the block's item form, which does not depend on
+            // block-state properties, so e.g. oak_stairs[facing=north]
+            // stores minecraft:oak_stairs.
+            Block block = parseBlock(buildContext, text).getState().getBlock();
+            String iconId = BuiltInRegistries.BLOCK.getKey(block).toString();
+            service.setRepositoryIcon(repository, iconId);
+            success(player, "Repository icon for '" + repository + "' set to " + iconId + ".");
+            openWorkspace(player, service, buildContext, repository);
+        });
+    }
+
+    /**
+     * Resolves the display icon for a repository-list entry.  A missing
+     * setting uses the default chest representation; a corrupt or
+     * unresolvable stored identifier also falls back to the chest instead of
+     * crashing the list.
+     */
+    private static ItemLike repositoryIconItem(
+            Git4McService service, CommandBuildContext buildContext, String repository
+    ) {
+        Optional<String> storedIcon = service.repositoryIcon(repository);
+        if (storedIcon.isEmpty()) {
+            return Items.CHEST;
+        }
+        try {
+            Item icon = parseBlock(buildContext, storedIcon.get()).getState().getBlock().asItem();
+            // A block without a real item form would render as an empty
+            // stack; keep the default representation instead.
+            return icon == Items.AIR ? Items.CHEST : icon;
+        } catch (RuntimeException e) {
+            Git4Mc.LOGGER.warn("Repository '{}' has an unresolvable display icon '{}'; "
+                    + "falling back to the default chest icon.", repository, storedIcon.get(), e);
+            return Items.CHEST;
+        }
     }
 
     private static void placeBlock(
@@ -525,10 +636,6 @@ public final class Git4McGui {
         success(player, "Schematic HTTP: configured=" + (config.enabled() ? "enabled" : "disabled")
                 + ", running=" + service.httpRunning() + ", host=" + config.host()
                 + ", port=" + config.port());
-    }
-
-    private static String activeRepository(Git4McService service) {
-        return service.workspaceManager().requireActiveRepository();
     }
 
     private static String statusText(StatusInfo status) {

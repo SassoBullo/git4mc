@@ -1,10 +1,13 @@
 package com.sassobullo.git4mc.workspace;
 
 import com.sassobullo.git4mc.Git4Mc;
+import com.sassobullo.git4mc.PlayerSelectionSync;
 import com.sassobullo.git4mc.repo.RepoManager;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Vec3i;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -47,13 +50,30 @@ public final class WorkspaceManager {
     private final MinecraftServer server;
     private final RepoManager repositories;
     private final WorkspaceLayout layout;
+    /**
+     * Task 28: the dimension-pool metadata store backing per-player
+     * select/teleport.  Nullable: the legacy constructors keep working for
+     * server-global paths, but {@link #selectAndTeleport} fails explicitly
+     * without a store.  {@code Git4McService} always wires the save-backed
+     * store.
+     */
+    private final DimensionMetadata dimensionMetadata;
     private final Path activeRepositoryFile;
     private final Object activeMutex = new Object();
     private volatile String activeRepository;
 
     public WorkspaceManager(MinecraftServer server, RepoManager repositories) {
+        this(server, repositories, (DimensionMetadata) null);
+    }
+
+    /**
+     * Task 28: constructs the manager with the dimension-pool metadata store
+     * required by the per-player select/teleport API.
+     */
+    public WorkspaceManager(MinecraftServer server, RepoManager repositories,
+            DimensionMetadata dimensionMetadata) {
         this(server, repositories, WorkspaceLayout.forRepositoryRoot(
-                Objects.requireNonNull(repositories, "repositories").root()));
+                Objects.requireNonNull(repositories, "repositories").root()), dimensionMetadata);
     }
 
     public WorkspaceManager(RepoManager repositories, MinecraftServer server) {
@@ -67,9 +87,17 @@ public final class WorkspaceManager {
     public WorkspaceManager(
             MinecraftServer server, RepoManager repositories, WorkspaceLayout layout
     ) {
+        this(server, repositories, layout, null);
+    }
+
+    public WorkspaceManager(
+            MinecraftServer server, RepoManager repositories, WorkspaceLayout layout,
+            DimensionMetadata dimensionMetadata
+    ) {
         this.server = Objects.requireNonNull(server, "server");
         this.repositories = Objects.requireNonNull(repositories, "repositories");
         this.layout = Objects.requireNonNull(layout, "layout");
+        this.dimensionMetadata = dimensionMetadata;
         Path stateFile = this.layout.stateFile().orElse(null);
         this.activeRepositoryFile = stateFile == null
                 ? null
@@ -117,6 +145,249 @@ public final class WorkspaceManager {
     /** Alias for {@link #workspaceLevel()}. */
     public ServerLevel getWorkspaceLevel() {
         return workspaceLevel();
+    }
+
+    /**
+     * Task 28: resolves one dimension-pool level ({@code
+     * git4mc:workspace_00} … {@code git4mc:workspace_63}) by its metadata
+     * identifier, mirroring {@link #workspaceLevel()} for an arbitrary pool
+     * dimension.  Pool levels are created eagerly at startup (task 26), so a
+     * null lookup means the data-pack dimension is missing or failed to
+     * load.
+     */
+    public ServerLevel poolLevel(Identifier dimensionId) {
+        requireServerThread();
+        Objects.requireNonNull(dimensionId, "dimensionId");
+        ServerLevel level = server.getLevel(ResourceKey.create(Registries.DIMENSION, dimensionId));
+        if (level == null) {
+            throw new IllegalStateException("Pool dimension '" + dimensionId
+                    + "' is not loaded; check data/git4mc/dimension/"
+                    + dimensionId.getPath() + ".json and reload data packs");
+        }
+        return level;
+    }
+
+    /**
+     * Task 28: selects {@code repository} for {@code player} only and
+     * teleports only that player into the repository's pool dimension.
+     *
+     * <p>Flow: validate the name and open the repository (selection never
+     * creates repositories), assign the pool metadata on first use
+     * (select-initializes pattern, persisted to the metadata state file),
+     * resolve the pool level, initialize the region with the legacy safe
+     * semantics (bedrock foundation at the bounds origin level, never
+     * clearing existing blocks or entities, refusing to lay a foundation over
+     * somebody else's build), load the destination chunks so block checks are
+     * truthful, and teleport through the proven
+     * {@code ServerPlayer.teleportTo} path to the deterministic safe spawn
+     * preferred at the region centre.</p>
+     *
+     * <p>Consistency rule with task 27's sync: the runtime selection is
+     * written <em>only after a successful teleport</em>.  A failed call
+     * (missing level, failed assignment, unsafe destination, refused
+     * initialization, teleport rejection) leaves the selection and the
+     * player's location exactly as they were, so the store never claims the
+     * player is in a repository they are not standing in.  On success the
+     * explicit {@code select} agrees with (and is the final word after) the
+     * {@code AFTER_PLAYER_CHANGE_LEVEL} sync, which re-resolves the selection
+     * from the destination dimension inside the teleport call.</p>
+     *
+     * <p>All failures throw explicitly; this method never returns without
+     * having teleported the player and selected the repository.</p>
+     */
+    public void selectAndTeleport(ServerPlayer player, String repository) {
+        requireServerThread();
+        Objects.requireNonNull(player, "player");
+        String validRepository = RepoManager.validateRepositoryName(repository);
+        DimensionMetadata metadata = requireDimensionMetadata();
+        // Selecting never creates repositories; the legacy select path only
+        // opens existing ones.
+        repositories.openRepository(validRepository);
+        boolean firstUse = metadata.entryIfPresent(validRepository).isEmpty();
+        DimensionMetadata.Entry entry = metadata.assign(validRepository);
+        PoolDestination destination = PoolDestination.forEntry(entry, firstUse);
+        ServerLevel level;
+        BlockPos spawn;
+        boolean foundationLaid = false;
+        try {
+            level = poolLevel(destination.dimensionId());
+            validatePoolRegion(level, destination);
+            foundationLaid = initializePoolRegion(level, destination);
+            spawn = requireSafeSpawn(level, destination);
+        } catch (RuntimeException | Error failure) {
+            if (firstUse && !foundationLaid) {
+                // Mirror the legacy releaseAssignment rollback: do not leave
+                // a refused repository looking assigned on a later select.
+                // Once the foundation landed it is never released, because a
+                // cleared assignment would make the next first-use attempt
+                // refuse the region as "not empty".
+                try {
+                    metadata.clear(validRepository);
+                } catch (RuntimeException rollbackFailure) {
+                    failure.addSuppressed(rollbackFailure);
+                }
+            }
+            throw failure;
+        }
+        // The selection is deliberately untouched until here: every failure
+        // above must leave selection and location consistent.
+        boolean teleported = player.teleportTo(level,
+                spawn.getX() + 0.5,
+                spawn.getY(),
+                spawn.getZ() + 0.5,
+                Set.of(),
+                player.getYRot(),
+                player.getXRot(),
+                true);
+        if (!teleported) {
+            throw new IllegalStateException("Could not teleport player "
+                    + player.getName().getString() + " to repository '" + validRepository
+                    + "' workspace dimension " + destination.dimensionId());
+        }
+        player.resetFallDistance();
+        PlayerSelectionSync.selection().select(player.getUUID(), validRepository);
+    }
+
+    /**
+     * Task 28: the defined no-selection destination — teleports {@code
+     * player} to the overworld/display dimension at the border-adjusted
+     * respawn position (the same safe fallback the legacy player relocation
+     * uses) and ends with the selection cleared.
+     *
+     * <p>Consistency rule: arrival in the overworld resolves to no repository
+     * in task 27's sync, so the explicit {@code clear} after a successful
+     * teleport agrees with the sync outcome; it also covers a degraded sync
+     * (a failing metadata lookup fails safe to a cleared selection, and this
+     * write is the final word).  A failed teleport leaves the selection
+     * untouched: the player has not moved, so their previous selection still
+     * describes their location.</p>
+     */
+    public void teleportToDefaultDestination(ServerPlayer player) {
+        requireServerThread();
+        Objects.requireNonNull(player, "player");
+        ServerLevel overworld = server.overworld();
+        BlockPos destination = overworldRespawn();
+        boolean teleported = player.teleportTo(overworld,
+                destination.getX() + 0.5,
+                destination.getY(),
+                destination.getZ() + 0.5,
+                Set.of(),
+                player.getYRot(),
+                player.getXRot(),
+                true);
+        if (!teleported) {
+            throw new IllegalStateException("Could not teleport player "
+                    + player.getName().getString() + " to the default overworld destination");
+        }
+        player.resetFallDistance();
+        PlayerSelectionSync.selection().clear(player.getUUID());
+    }
+
+    private DimensionMetadata requireDimensionMetadata() {
+        if (dimensionMetadata == null) {
+            throw new IllegalStateException("Per-player workspace selection requires dimension"
+                    + " metadata; construct the WorkspaceManager with a DimensionMetadata store"
+                    + " (Git4McService wires the save-backed store)");
+        }
+        return dimensionMetadata;
+    }
+
+    /**
+     * Validates a pool destination against its resolved level: the level must
+     * be exactly the entry's pool dimension, the bounds must fit the
+     * dimension Y range and world border, and the coordinates must not
+     * overflow.  Mirrors {@link WorkspaceLayout#validateRegion} for the
+     * legacy shared dimension, minus its fixed-dimension check.
+     */
+    private void validatePoolRegion(ServerLevel level, PoolDestination destination) {
+        WorkspaceLayout.Region region = destination.region();
+        Identifier actual = level.dimension().identifier();
+        if (!destination.dimensionId().equals(actual)) {
+            throw new IllegalStateException("Repository '" + destination.repository()
+                    + "' workspace dimension mismatch: expected " + destination.dimensionId()
+                    + " but resolved " + actual);
+        }
+        long maxX = (long) region.origin().getX() + region.size().getX() - 1L;
+        long maxY = (long) region.origin().getY() + region.size().getY() - 1L;
+        long maxZ = (long) region.origin().getZ() + region.size().getZ() - 1L;
+        if (maxX > Integer.MAX_VALUE || maxY > Integer.MAX_VALUE || maxZ > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Pool workspace region '"
+                    + destination.repository() + "' coordinates overflow");
+        }
+        int minY = level.dimensionType().minY();
+        int maxLevelY = minY + level.dimensionType().height() - 1;
+        if (region.origin().getY() < minY || maxY > maxLevelY) {
+            throw new IllegalArgumentException("Pool workspace region '"
+                    + destination.repository() + "' does not fit in dimension Y range "
+                    + minY + ".." + maxLevelY);
+        }
+        WorkspaceLayout.validateWorldBorder(region, level.getWorldBorder());
+    }
+
+    /**
+     * Initializes the pool region with the legacy safe semantics: a bedrock
+     * foundation at the bounds origin level, never clearing existing blocks
+     * or entities.  A complete foundation is never rewritten (idempotent
+     * re-select).  On first use the whole region must be empty — mirroring
+     * the legacy refusal to lay a foundation over somebody else's build.  For
+     * a pre-existing assignment whose foundation is incomplete (for example
+     * an entry created by an icon assignment before any world visit), only
+     * air or bedrock may occupy the foundation level; anything else is
+     * refused rather than overwritten.
+     *
+     * @return whether this call laid the foundation
+     */
+    private boolean initializePoolRegion(ServerLevel level, PoolDestination destination) {
+        WorkspaceLayout.Region region = destination.region();
+        // Block checks silently no-op or lie until the region chunks are
+        // loaded; the legacy paths load them synchronously for the same
+        // reason.  The resident player's own tickets keep the destination
+        // chunks loaded after the teleport, exactly like the legacy path.
+        BuildSnapshot.loadRegionChunks(level, region.origin(), region.size());
+        BlockPos max = region.max();
+        int foundationY = region.origin().getY();
+        boolean foundationComplete = true;
+        boolean foreignBlockAtFoundation = false;
+        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+        for (int x = region.origin().getX(); x <= max.getX(); x++) {
+            for (int z = region.origin().getZ(); z <= max.getZ(); z++) {
+                cursor.set(x, foundationY, z);
+                BlockState state = level.getBlockState(cursor);
+                if (state.getBlock() == Blocks.BEDROCK) {
+                    continue;
+                }
+                foundationComplete = false;
+                if (!state.isAir()) {
+                    foreignBlockAtFoundation = true;
+                }
+            }
+        }
+        if (foundationComplete) {
+            return false;
+        }
+        if (destination.initializeNeeded()) {
+            if (!isRegionEmpty(level, region)) {
+                throw new IllegalStateException("Refusing to initialize repository '"
+                        + destination.repository() + "' because its pool workspace region is"
+                        + " not empty");
+            }
+        } else if (foreignBlockAtFoundation) {
+            throw new IllegalStateException("Refusing to lay the foundation for repository '"
+                    + destination.repository() + "' because blocks other than air or bedrock"
+                    + " occupy its foundation level in " + destination.dimensionId());
+        }
+        layFoundationBlocks(level, region);
+        return true;
+    }
+
+    /** Validates the pool region, loads its chunks, and requires a safe spawn. */
+    private BlockPos requireSafeSpawn(ServerLevel level, PoolDestination destination) {
+        WorkspaceLayout.Region region = destination.region();
+        BuildSnapshot.loadRegionChunks(level, region.origin(), region.size());
+        return findSafeSpawnInRegion(level, region).orElseThrow(() ->
+                new IllegalStateException("No safe spawn position found in repository '"
+                        + destination.repository() + "' workspace dimension "
+                        + destination.dimensionId()));
     }
 
     /**
@@ -327,6 +598,9 @@ public final class WorkspaceManager {
     public byte[] captureRegion(String repository) {
         requireServerThread();
         String validRepository = requireExistingRepository(repository);
+        // Task 29: content operations refuse pool-assigned repositories
+        // instead of silently capturing the legacy shared-dimension region.
+        requireContentOperationsSupported(validRepository);
         WorkspaceLayout.Region region = existingRegion(validRepository);
         ServerLevel level = workspaceLevel();
         return BuildSnapshot.capture(level, region);
@@ -349,6 +623,10 @@ public final class WorkspaceManager {
         requireServerThread();
         String validRepository = RepoManager.validateRepositoryName(repository);
         Objects.requireNonNull(data, "data");
+        // Task 29: guard before the first snapshot read or write, so a
+        // refused pool-assigned repository cannot leave its working file
+        // behind a half-executed transaction.
+        requireContentOperationsSupported(validRepository);
         // Capture the pre-transaction file bytes before anything can fail, so
         // a failed world restoration can restore the exact previous state. A
         // capture failure aborts before the world or the file is touched.
@@ -391,6 +669,10 @@ public final class WorkspaceManager {
         requireServerThread();
         Objects.requireNonNull(data, "data");
         String validRepository = requireExistingRepository(repository);
+        // Task 29: defense in depth — restoreWorkspace guards earlier, but
+        // the public region restore must refuse pool-assigned repositories
+        // on its own as well.
+        requireContentOperationsSupported(validRepository);
         WorkspaceLayout.Region region = existingRegion(validRepository);
         ServerLevel level = workspaceLevel();
         WorkspaceLayout.validateRegion(level, region);
@@ -426,6 +708,9 @@ public final class WorkspaceManager {
     public WorkspaceLayout.Region resetWorkspace(String repository) {
         requireServerThread();
         String validRepository = requireExistingRepository(repository);
+        // Task 29: resetting is a content operation; pool-assigned
+        // repositories refuse it rather than clearing a legacy region.
+        requireContentOperationsSupported(validRepository);
         WorkspaceLayout.Region region = existingRegion(validRepository);
         ServerLevel level = workspaceLevel();
         resetRegion(level, region);
@@ -580,6 +865,16 @@ public final class WorkspaceManager {
     /** Lays a foundation without clearing any existing blocks or entities. */
     private void layFoundation(ServerLevel level, WorkspaceLayout.Region region) {
         WorkspaceLayout.validateRegion(level, region);
+        layFoundationBlocks(level, region);
+    }
+
+    /**
+     * The foundation loop shared by the legacy dimension (after
+     * {@link WorkspaceLayout#validateRegion}) and the task 28 pool path
+     * (after {@link #validatePoolRegion}): a bedrock layer at the region
+     * origin level which never clears any existing block.
+     */
+    private void layFoundationBlocks(ServerLevel level, WorkspaceLayout.Region region) {
         int foundationY = region.origin().getY();
         BlockPos max = region.max();
         List<BlockPos> placed = new ArrayList<>();
@@ -700,7 +995,17 @@ public final class WorkspaceManager {
         Objects.requireNonNull(region, "region");
         WorkspaceLayout.validateRegion(level, region);
         BuildSnapshot.loadRegionChunks(level, region.origin(), region.size());
+        return findSafeSpawnInRegion(level, region);
+    }
 
+    /**
+     * The centre-preferred safe-spawn scan shared by the legacy dimension
+     * (after {@link WorkspaceLayout#validateRegion} and chunk loading) and
+     * the task 28 pool path (after {@link #validatePoolRegion} and chunk
+     * loading).  Requires loaded region chunks: block checks on unloaded
+     * chunks are not truthful.
+     */
+    private Optional<BlockPos> findSafeSpawnInRegion(ServerLevel level, WorkspaceLayout.Region region) {
         BlockPos preferred = region.spawn();
         if (isSafeSpawn(level, region, preferred)) {
             return Optional.of(preferred);
@@ -768,6 +1073,10 @@ public final class WorkspaceManager {
         Objects.requireNonNull(player, "player");
         Objects.requireNonNull(state, "state");
         String validRepository = requireExistingRepository(repository);
+        // Task 29: block placement is a content operation; pool-assigned
+        // repositories refuse it explicitly instead of writing into a legacy
+        // shared-dimension region.
+        requireContentOperationsSupported(validRepository);
         WorkspaceLayout.Region region = existingRegion(validRepository);
         ServerLevel playerLevel = player.level();
         if (!WorkspaceLayout.WORKSPACE_DIMENSION.equals(playerLevel.dimension())) {
@@ -843,6 +1152,38 @@ public final class WorkspaceManager {
         String validRepository = RepoManager.validateRepositoryName(repository);
         repositories.openRepository(validRepository);
         return validRepository;
+    }
+
+    /**
+     * Task 29: the content-operation guard.  Workspace content operations —
+     * capture, restore, reset, and block placement — still run against the
+     * legacy shared workspace dimension ({@link #workspaceLevel()}).  A
+     * repository with a dimension-pool assignment lives in its own pool
+     * dimension, so serving it from the legacy shared region would silently
+     * operate on the wrong place (and old shared-workspace saves are
+     * deliberately unsupported by this release).  Fail explicitly instead;
+     * making the content machinery pool-aware is future work and must not
+     * be guessed here.
+     *
+     * <p>Navigation (the task 28 per-player select/teleport) and Git-only
+     * operations (log, release listing, committed-ref exports, release
+     * creation) are not content operations and stay unaffected.  A manager
+     * constructed without a metadata store can never observe a pool
+     * assignment, so the legacy content path is the whole story there.</p>
+     */
+    private void requireContentOperationsSupported(String repository) {
+        if (dimensionMetadata == null) {
+            // A legacy-only construction (tools/tests): no pool assignment
+            // can exist, so there is nothing to guard.
+            return;
+        }
+        Optional<DimensionMetadata.Entry> entry = dimensionMetadata.entryIfPresent(repository);
+        if (entry.isPresent()) {
+            throw new IllegalStateException("Repository '" + repository + "' is assigned to pool"
+                    + " dimension " + entry.get().dimensionId() + "; workspace content operations"
+                    + " (capture, restore, reset, and block placement) still target the legacy"
+                    + " shared workspace dimension and refuse to run for pool-assigned repositories");
+        }
     }
 
     private WorkspaceLayout.Region existingRegion(String repository) {

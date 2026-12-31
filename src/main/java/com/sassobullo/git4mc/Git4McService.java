@@ -6,6 +6,7 @@ import com.sassobullo.git4mc.repo.CommitInfo;
 import com.sassobullo.git4mc.repo.RepoManager;
 import com.sassobullo.git4mc.repo.ReleaseInfo;
 import com.sassobullo.git4mc.repo.StatusInfo;
+import com.sassobullo.git4mc.workspace.BlockIgnoreStore;
 import com.sassobullo.git4mc.workspace.BuildSnapshot;
 import com.sassobullo.git4mc.workspace.DimensionMetadata;
 import com.sassobullo.git4mc.workspace.WorkspaceManager;
@@ -45,6 +46,8 @@ public final class Git4McService implements AutoCloseable {
     private final RepoManager repositories;
     private final WorkspaceManager workspaces;
     private final DimensionMetadata dimensionMetadata;
+    /** Task 30 (GitHub issue #1): the per-repository block ignore store. */
+    private final BlockIgnoreStore blockIgnores;
     private final Path exportDirectory;
     private final Path httpConfigFile;
 
@@ -63,7 +66,13 @@ public final class Git4McService implements AutoCloseable {
         // manager because task 28's per-player select/teleport API consumes
         // it through the manager's constructor.
         this.dimensionMetadata = DimensionMetadata.forStateDirectory(stateDirectory);
-        this.workspaces = new WorkspaceManager(server, repositories, dimensionMetadata);
+        // Task 30 (GitHub issue #1): the per-repository block ignore list is
+        // pure capture policy below the same state directory.  It is wired
+        // into the workspace manager so every capture path — commits,
+        // releases, exports, and status — consults it, and into the service
+        // so commands and GUIs configure it.
+        this.blockIgnores = BlockIgnoreStore.forStateDirectory(stateDirectory);
+        this.workspaces = new WorkspaceManager(server, repositories, dimensionMetadata, blockIgnores);
         this.exportDirectory = stateDirectory.resolve("schematics");
         this.httpConfigFile = stateDirectory.resolve(HTTP_CONFIG_FILE);
         this.httpConfig = loadHttpConfig();
@@ -121,6 +130,19 @@ public final class Git4McService implements AutoCloseable {
         workspaces.teleportToDefaultDestination(player);
     }
 
+    /**
+     * Task 38 (GitHub issue #10): permanently delete a repository — its Git
+     * data (history, refs, releases, and working-tree snapshot), pool region
+     * and metadata entry (pool index and display icon), block ignore list,
+     * active-repository selection, and stale per-player selections — through
+     * the workspace manager's ordered, player-safe removal.  Callers gate the
+     * operation (operator permission plus explicit confirmation) and run it on
+     * the server thread.
+     */
+    public void deleteRepository(String repository) {
+        workspaces.deleteRepository(repository);
+    }
+
     public Path stateDirectory() {
         return stateDirectory;
     }
@@ -155,6 +177,52 @@ public final class Git4McService implements AutoCloseable {
         dimensionMetadata.clearIcon(repository);
     }
 
+    /**
+     * Task 30 (GitHub issue #1): returns the persisted block ignore store
+     * below the save's state directory.  Capture consults it through the
+     * workspace manager; commands and GUIs configure it through the methods
+     * below.
+     */
+    public BlockIgnoreStore blockIgnores() {
+        return blockIgnores;
+    }
+
+    /**
+     * Returns the repository's ignored block identifiers in sorted order, or
+     * an empty list when the repository ignores nothing.
+     */
+    public List<String> ignoredBlocks(String repository) {
+        return blockIgnores.ignoredBlocks(repository);
+    }
+
+    /**
+     * Adds {@code blockId} to the repository's ignore list: new captures omit
+     * the block, existing snapshots keep it. Callers must validate the
+     * identifier against the block registry first; the store enforces only
+     * basic storage constraints (same contract as the display icon).
+     */
+    public void addIgnoredBlock(String repository, String blockId) {
+        blockIgnores.add(repository, blockId);
+    }
+
+    /**
+     * Removes {@code blockId} from the repository's ignore list so new
+     * captures include the block again. Removing an identifier the repository
+     * does not ignore is an idempotent no-op.
+     */
+    public void removeIgnoredBlock(String repository, String blockId) {
+        blockIgnores.remove(repository, blockId);
+    }
+
+    /**
+     * Clears the repository's entire ignore list; new captures include every
+     * block again. Clearing a repository without a list is an idempotent
+     * no-op.
+     */
+    public void clearIgnoredBlocks(String repository) {
+        blockIgnores.clear(repository);
+    }
+
     public Path exportDirectory() {
         return exportDirectory;
     }
@@ -175,6 +243,16 @@ public final class Git4McService implements AutoCloseable {
         return repositories.log(repository);
     }
 
+    /**
+     * Task 34: the current HEAD commit of a repository, used to mark it in
+     * the {@code log} command output and the GUI commit log. Empty for a
+     * repository with no commits — no HEAD exists there, and that is not an
+     * error.
+     */
+    public Optional<CommitInfo> headCommit(String repository) {
+        return repositories.headCommit(repository);
+    }
+
     public StatusInfo status(String repository) {
         String validRepository = RepoManager.validateRepositoryName(repository);
         repositories.openRepository(validRepository);
@@ -191,7 +269,11 @@ public final class Git4McService implements AutoCloseable {
         return repositories.listReleases(repository);
     }
 
-    /** Captures and commits the selected workspace. */
+    /**
+     * Captures and commits the selected workspace. Task 32: with no acting
+     * player this records the server identity (git config with the
+     * {@code git4mc} fallback), like a console commit.
+     */
     public CommitInfo commitActive(String message) {
         String repository = workspaces.requireActiveRepository();
         byte[] snapshot = workspaces.captureWorkspace(repository);

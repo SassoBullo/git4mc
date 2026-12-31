@@ -79,6 +79,34 @@ public final class BuildSnapshot {
 
     private static final String AUTHOR = "git4mc";
     private static final int UPDATE_ALL = 3;
+    /**
+     * Task 36 (issue #8): entity NBT keys whose values change every tick even
+     * though the world itself does not change.  {@code status} re-captures the
+     * workspace and compares the bytes with the last commit, so capturing
+     * this runtime state verbatim would make two captures of an unchanged
+     * world differ byte-wise and the tree would report uncommitted changes
+     * forever.
+     *
+     * <p>Removing a key is behaviour-safe: every corresponding load reads a
+     * fresh-state default when the key is absent — {@code Motion} falls back
+     * to {@code Vec3.ZERO}, {@code Air} to the maximum air supply, and all
+     * other keys in this set to {@code 0} or {@code false} — so a restored
+     * entity resumes from exactly the state a capture normalized to.  The
+     * normalization deliberately drops transient runtime progress (an item's
+     * age, a baby's growth, an arrow's flight time, burning, breathing,
+     * knockback invulnerability) while retaining everything which identifies
+     * the build: position, rotation, UUID, custom name, and every persistent
+     * payload.</p>
+     */
+    private static final Set<String> VOLATILE_ENTITY_NBT_KEYS = Set.of(
+            // Entity.saveWithoutId per-tick runtime state.
+            "Motion", "fall_distance", "Fire", "HasVisualFire", "Air", "OnGround",
+            "PortalCooldown", "invulnerable_time", "TicksFrozen",
+            // AgeableMob growth progress; "Age" is also the per-tick counter
+            // of ItemEntity and ExperienceOrb.
+            "Age", "ForcedAge", "AgeLocked",
+            // AbstractArrow flight counters.
+            "life", "shake");
     // Only vanilla air is sparse. Cave air and void air are real palette states
     // and must be retained so a capture/restore round trip does not normalize them.
     private static final List<Block> AIR_BLOCKS = List.of(Blocks.AIR);
@@ -101,11 +129,22 @@ public final class BuildSnapshot {
      * outside it) are conservatively omitted rather than saved partially.
      */
     public static byte[] capture(Level level, WorkspaceLayout.Region region) {
+        return capture(level, region, List.of());
+    }
+
+    /**
+     * Task 30 (GitHub issue #1): capture which omits the repository's ignored
+     * blocks.  The ignored blocks stay in the live world and in already
+     * committed snapshots; only this capture leaves them out, exactly like a
+     * {@code .gitignore} entry.  An empty or {@code null} list captures every
+     * block like {@link #capture(Level, WorkspaceLayout.Region)}.
+     */
+    public static byte[] capture(Level level, WorkspaceLayout.Region region, List<Block> ignoredBlocks) {
         Objects.requireNonNull(level, "level");
         Objects.requireNonNull(region, "region");
         requireServerThread(level);
         WorkspaceLayout.validateRegion(level, region);
-        return capture(level, region.origin(), region.size());
+        return capture(level, region.origin(), region.size(), ignoredBlocks);
     }
 
     /**
@@ -123,6 +162,19 @@ public final class BuildSnapshot {
      * outside it) are conservatively omitted rather than saved partially.
      */
     public static byte[] capture(Level level, BlockPos origin, Vec3i size) {
+        return capture(level, origin, size, List.of());
+    }
+
+    /**
+     * Task 30 (GitHub issue #1): capture which omits {@code ignoredBlocks}
+     * (whole blocks, every state of each listed block) in addition to the
+     * exact vanilla air which is never sparse-captured.  A {@code null} list
+     * is treated as empty.  The exclusion is applied while scanning the world
+     * (the same vanilla mechanism as the air exclusion), so an ignored block
+     * and its block entity are omitted together and the dense template never
+     * materialises a record for them.
+     */
+    public static byte[] capture(Level level, BlockPos origin, Vec3i size, List<Block> ignoredBlocks) {
         Objects.requireNonNull(level, "level");
         Objects.requireNonNull(origin, "origin");
         Objects.requireNonNull(size, "size");
@@ -132,7 +184,7 @@ public final class BuildSnapshot {
             loadRegionChunks(serverLevel, origin, size);
         }
 
-        return writeTag(captureTemplate(level, origin, size));
+        return writeTag(captureTemplate(level, origin, size, ignoredBlocks));
     }
 
     /**
@@ -141,20 +193,46 @@ public final class BuildSnapshot {
      * rather than after a dense template has already consumed the NBT quota.
      */
     private static CompoundTag captureTemplate(Level level, BlockPos origin, Vec3i size) {
+        return captureTemplate(level, origin, size, List.of());
+    }
+
+    /**
+     * Task 30 (GitHub issue #1): the capture scan with the repository's
+     * ignored blocks extended into vanilla's exclusion list.  The restore
+     * rollback backup deliberately uses the no-ignore variant above: a
+     * rollback must represent every block which is actually present, even the
+     * ones the repository currently ignores.
+     */
+    private static CompoundTag captureTemplate(
+            Level level, BlockPos origin, Vec3i size, List<Block> ignoredBlocks
+    ) {
         StructureTemplate template = new StructureTemplate();
         template.setAuthor(AUTHOR);
         // The boolean argument includes entities.  StructureTemplate itself
         // excludes Player instances from this list.  Only exact vanilla air is
         // excluded here, so cave air, void air, and modded air-like states are
         // captured as real palette records instead of being normalized away.
-        template.fillFromWorld(level, origin, size, true, AIR_BLOCKS);
+        // Task 30: the repository's ignored blocks join the same exclusion
+        // list, so fillFromWorld omits both their records and their block
+        // entities while scanning the world.
+        List<Block> excludedBlocks = new ArrayList<>(AIR_BLOCKS);
+        if (ignoredBlocks != null) {
+            for (Block ignored : ignoredBlocks) {
+                if (!excludedBlocks.contains(ignored)) {
+                    excludedBlocks.add(ignored);
+                }
+            }
+        }
+        template.fillFromWorld(level, origin, size, true, excludedBlocks);
         // Vanilla cannot register an ordinary block entity on a state that
         // does not host one.  fillFromWorld excludes exact vanilla air, so an
         // entity there would otherwise be dropped silently, while an entity
         // on cave air, void air, or a modded air-like state would be captured
         // but rejected by every restore.  Fail with an actionable error
-        // instead of emitting a snapshot no restore can accept.
-        validateCapturableBlockEntities(level, origin, size);
+        // instead of emitting a snapshot no restore can accept.  Task 30: an
+        // ignored position is exempt — its block entity is not captured, so
+        // it cannot make the snapshot unrestorable.
+        validateCapturableBlockEntities(level, origin, size, ignoredBlocks);
         CompoundTag tag = template.save(new CompoundTag());
         // fillFromWorld queries a one-block-expanded area and also visits
         // passengers.  A passenger saved as a top-level entry has no id (its
@@ -163,6 +241,10 @@ public final class BuildSnapshot {
         // complete, loadable root entries; blocks and block entities are not
         // touched by this filter.
         filterCapturedEntities(level, size, tag);
+        // Task 36 (issue #8): normalize the per-tick entity runtime state
+        // which the filter retained, so an unchanged world captures
+        // byte-identically and status can compare against the last commit.
+        normalizeCapturedEntities(tag);
         // This is the same structural check used by restore.  In particular,
         // do not let a malformed entity record escape capture and fail later.
         validateStructure(tag, size);
@@ -174,8 +256,14 @@ public final class BuildSnapshot {
      * host one.  Vanilla registration requires {@code state.hasBlockEntity()},
      * so such an entity could neither be re-placed nor rolled back.  Failing
      * here keeps the destination untouched and names the offending position.
+     *
+     * <p>Task 30: positions whose block is on the capture's ignore list are
+     * exempt — fillFromWorld omits those blocks and their entities together,
+     * so such an entity cannot make the emitted snapshot unrestorable.</p>
      */
-    static void validateCapturableBlockEntities(Level level, BlockPos origin, Vec3i size) {
+    static void validateCapturableBlockEntities(
+            Level level, BlockPos origin, Vec3i size, List<Block> ignoredBlocks
+    ) {
         Objects.requireNonNull(level, "level");
         Objects.requireNonNull(origin, "origin");
         Objects.requireNonNull(size, "size");
@@ -190,6 +278,11 @@ public final class BuildSnapshot {
                         continue;
                     }
                     BlockState state = level.getBlockState(cursor);
+                    if (ignoredBlocks != null && ignoredBlocks.contains(state.getBlock())) {
+                        // Task 30: an ignored block is not captured, and its
+                        // entity is not captured with it.
+                        continue;
+                    }
                     if (!state.hasBlockEntity()) {
                         throw new IllegalStateException("Cannot capture the block entity at "
                                 + cursor.toShortString() + " because " + state.getBlock()
@@ -355,6 +448,11 @@ public final class BuildSnapshot {
      * is restored on a best-effort basis.  If that rollback itself fails, the
      * original exception carries the rollback failure as suppressed and the
      * region can be partially restored rather than silently left cleared.
+     * Entities which the clear or placement writes spawn as vanilla side
+     * effects are swept once the destination state is in place, so a completed
+     * restore leaves the region holding exactly the snapshot's blocks and
+     * entities — no dropped items or other debris from the replaced state
+     * (GitHub issue #5).
      */
     public static void restore(
             ServerLevel level, BlockPos origin, Vec3i size, byte[] data
@@ -380,7 +478,7 @@ public final class BuildSnapshot {
         // duplicate passenger records, this gives rollback exactly the same
         // recursive entity representation as the snapshot being restored.
         CompoundTag backupTag = captureTemplate(level, origin, size);
-        validateBackupEntities(level, origin, size, backupTag);
+        Set<UUID> backupEntityUuids = validateBackupEntities(level, origin, size, backupTag);
         validateBackupBlockEntities(level, origin, size, backupTag);
         StructureTemplate backup = new StructureTemplate();
         backup.load(blocks, backupTag);
@@ -390,15 +488,37 @@ public final class BuildSnapshot {
             // write.  The backup above contains no players, just as capture
             // does, and clearRegion rejects a region which contains one.
             clearRegion(level, origin, size);
+            // The expected set for the post-restore sweep starts with the
+            // snapshot's declared entity UUIDs and gains the UUIDs the
+            // insertion actually registered: a snapshot whose NBT carries no
+            // explicit UUID makes every load draw a fresh random one, so the
+            // validation load and the placement load disagree, and only the
+            // inserted UUIDs identify the entities the region really holds.
+            Set<UUID> expectedEntityUuids = new HashSet<>(snapshotEntityUuids);
             if (hasContent(parsed.tag())) {
-                place(level, origin, parsed.template(), parsed.tag());
+                place(level, origin, parsed.template(), parsed.tag(), expectedEntityUuids);
             }
+            // Block writes can spawn entities as vanilla side effects — a
+            // replaced redstone wire drops its item synchronously through
+            // neighbor updates, for example — and those side effects happen
+            // after the entity sweep which precedes the writes, so they would
+            // otherwise persist in the region (GitHub issue #5).  Once the
+            // destination state is in place, every non-player entity inside
+            // the region which the restore did not deliberately place is
+            // restore debris and is discarded.
+            discardSideEffectEntities(level, origin, size, expectedEntityUuids);
         } catch (RuntimeException | Error placementFailure) {
             try {
                 clearRegion(level, origin, size);
+                Set<UUID> rollbackExpectedUuids = new HashSet<>(backupEntityUuids);
                 if (hasContent(backupTag)) {
-                    place(level, origin, backup, backupTag);
+                    place(level, origin, backup, backupTag, rollbackExpectedUuids);
                 }
+                // The rollback writes can spawn side-effect entities too;
+                // sweep them with the backup's entity UUIDs and the UUIDs
+                // the rollback insertion registered as the expected set so
+                // a failed restore still ends debris-free.
+                discardSideEffectEntities(level, origin, size, rollbackExpectedUuids);
             } catch (RuntimeException | Error rollbackFailure) {
                 // Rollback is best effort.  Preserve the original failure and
                 // make a partially-restored region visible to the caller via
@@ -414,8 +534,11 @@ public final class BuildSnapshot {
      * absent from the backup.  Normal captures deliberately omit entities that
      * cross a boundary or cannot be loaded, but a rollback must not silently
      * lose those entities.
+     *
+     * @return the UUID of every root and passenger in the backup, which is
+     *         also the set of entities a rollback deliberately re-places
      */
-    private static void validateBackupEntities(
+    private static Set<UUID> validateBackupEntities(
             ServerLevel level, BlockPos origin, Vec3i size, CompoundTag backupTag
     ) {
         Set<UUID> backedUpIds = new HashSet<>();
@@ -438,6 +561,7 @@ public final class BuildSnapshot {
                         + "refusing to discard it");
             }
         }
+        return backedUpIds;
     }
 
     /**
@@ -544,6 +668,10 @@ public final class BuildSnapshot {
      * A vehicle/passenger tree which crosses the region boundary is never
      * broken apart either: discarding only part of such a tree would silently
      * orphan the rest, so the whole clear is refused before its first write.
+     * Entities which the block writes spawn as vanilla side effects — dropped
+     * items from a replaced redstone wire, for example — are swept after the
+     * writes, so the region is guaranteed empty of non-player entities when
+     * the clear returns.
      */
     public static void clearRegion(ServerLevel level, BlockPos origin, Vec3i size) {
         Objects.requireNonNull(level, "level");
@@ -600,6 +728,44 @@ public final class BuildSnapshot {
                     }
                 }
             }
+        }
+        // A block write can spawn entities as a vanilla side effect — a
+        // removed support makes a neighbor redstone wire drop its item
+        // synchronously through neighbor updates, for example — and those
+        // spawns happen after the entity sweep above.  The clear contract is
+        // that no non-player entity remains afterwards, so sweep the
+        // side-effect debris before returning (GitHub issue #5).
+        discardSideEffectEntities(level, origin, size, Set.of());
+    }
+
+    /**
+     * Discards every non-player entity inside the region which the operation
+     * did not deliberately place.  Block writes during a clear or a placement
+     * can spawn entities as vanilla side effects, and those spawns happen
+     * after the entity sweep which precedes the writes, so they would
+     * otherwise persist in the region.  Players are never discarded, matching
+     * the clear's treatment of them.
+     *
+     * @param expectedUuids the UUID of every entity the operation deliberately
+     *                      placed inside the region; every other non-player
+     *                      entity whose bounding box intersects the region is
+     *                      side-effect debris and is discarded
+     */
+    private static void discardSideEffectEntities(
+            ServerLevel level, BlockPos origin, Vec3i size, Set<UUID> expectedUuids
+    ) {
+        AABB bounds = bounds(origin, size);
+        // Copy the result before discarding entities; entity removal can
+        // affect the level's entity lookup while the list is being iterated.
+        List<Entity> entities = List.copyOf(level.getEntities(
+                (Entity) null, bounds, entity -> !(entity instanceof Player)));
+        for (Entity entity : entities) {
+            // An already-removed entity needs no second discard; entity
+            // removal cascades into passengers and the level's bookkeeping.
+            if (entity.isRemoved() || expectedUuids.contains(entity.getUUID())) {
+                continue;
+            }
+            entity.discard();
         }
     }
 
@@ -929,6 +1095,36 @@ public final class BuildSnapshot {
         tag.put("entities", retained);
     }
 
+    /**
+     * Task 36 (issue #8): strips {@link #VOLATILE_ENTITY_NBT_KEYS} from every
+     * retained entity record so two captures of an unchanged world produce
+     * identical bytes.  Runs after {@link #filterCapturedEntities}, which has
+     * already validated that each record carries an {@code nbt} compound and
+     * a well-formed (possibly nested) {@code Passengers} tree, so this walk
+     * cannot meet malformed structure.  The same keys are stripped inside
+     * passenger NBT because passengers store their own runtime state there.
+     */
+    static void normalizeCapturedEntities(CompoundTag tag) {
+        if (!tag.contains("entities")) {
+            return;
+        }
+        ListTag entities = requiredList(tag, "entities");
+        for (int i = 0; i < entities.size(); i++) {
+            CompoundTag entityInfo = requiredCompoundElement(entities, i, "entity");
+            normalizeEntityNbt(requiredCompound(entityInfo, "nbt"));
+        }
+    }
+
+    private static void normalizeEntityNbt(CompoundTag entityNbt) {
+        VOLATILE_ENTITY_NBT_KEYS.forEach(entityNbt::remove);
+        if (entityNbt.contains("Passengers")) {
+            ListTag passengers = requiredList(entityNbt, "Passengers");
+            for (int i = 0; i < passengers.size(); i++) {
+                normalizeEntityNbt(requiredCompoundElement(passengers, i, "passenger"));
+            }
+        }
+    }
+
     private static void checkCapturedEntityPosition(CompoundTag entityInfo, Vec3i size) {
         ListTag pos = requiredList(entityInfo, "pos");
         if (pos.size() != 3) {
@@ -1152,8 +1348,22 @@ public final class BuildSnapshot {
         return !optionalList(tag, "blocks").isEmpty() || !optionalList(tag, "entities").isEmpty();
     }
 
+    /**
+     * Places a validated template and its entity trees into the world.
+     *
+     * @param insertedEntityUuids output set which gains the UUID of every
+     *                            entity the insertion actually registered, so
+     *                            the caller's post-placement debris sweep can
+     *                            tell the deliberately placed entities apart
+     *                            from side-effect spawns.  A snapshot whose
+     *                            entity NBT carries no explicit UUID draws a
+     *                            fresh random UUID on every load, so the
+     *                            inserted UUIDs — not the validation load's —
+     *                            are the ones the region really holds.
+     */
     private static void place(
-            ServerLevel level, BlockPos origin, StructureTemplate template, CompoundTag tag
+            ServerLevel level, BlockPos origin, StructureTemplate template, CompoundTag tag,
+            Set<UUID> insertedEntityUuids
     ) {
         StructurePlaceSettings settings = new StructurePlaceSettings();
         // Vanilla's entity placement removes UUIDs and uses EntityType.create,
@@ -1207,6 +1417,11 @@ public final class BuildSnapshot {
                             "Workspace snapshot entity was not completely restored: "
                                     + part.getStringUUID());
                 }
+                // Record the UUID which the insertion actually registered:
+                // the caller's post-placement sweep must keep exactly these
+                // entities, and a snapshot without explicit UUIDs only draws
+                // the UUIDs which really landed at this very load.
+                insertedEntityUuids.add(part.getUUID());
             }
         }
     }

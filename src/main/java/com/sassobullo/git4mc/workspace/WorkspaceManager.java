@@ -5,6 +5,7 @@ import com.sassobullo.git4mc.PlayerSelectionSync;
 import com.sassobullo.git4mc.repo.RepoManager;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.HolderGetter;
 import net.minecraft.core.Vec3i;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
@@ -28,10 +29,12 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
+import java.util.UUID;
 
 /**
  * Server-side entry point for repository workspaces.
@@ -58,6 +61,13 @@ public final class WorkspaceManager {
      * store.
      */
     private final DimensionMetadata dimensionMetadata;
+    /**
+     * Task 30 (GitHub issue #1): the per-repository block ignore store which
+     * capture consults.  Nullable like {@link #dimensionMetadata}: the legacy
+     * constructors keep working, and a manager without a store simply captures
+     * every block.  {@code Git4McService} always wires the save-backed store.
+     */
+    private final BlockIgnoreStore blockIgnores;
     private final Path activeRepositoryFile;
     private final Object activeMutex = new Object();
     private volatile String activeRepository;
@@ -72,8 +82,18 @@ public final class WorkspaceManager {
      */
     public WorkspaceManager(MinecraftServer server, RepoManager repositories,
             DimensionMetadata dimensionMetadata) {
+        this(server, repositories, dimensionMetadata, (BlockIgnoreStore) null);
+    }
+
+    /**
+     * Task 30 (GitHub issue #1): constructs the manager with the per-repository
+     * block ignore store which capture consults.
+     */
+    public WorkspaceManager(MinecraftServer server, RepoManager repositories,
+            DimensionMetadata dimensionMetadata, BlockIgnoreStore blockIgnores) {
         this(server, repositories, WorkspaceLayout.forRepositoryRoot(
-                Objects.requireNonNull(repositories, "repositories").root()), dimensionMetadata);
+                Objects.requireNonNull(repositories, "repositories").root()),
+                dimensionMetadata, blockIgnores);
     }
 
     public WorkspaceManager(RepoManager repositories, MinecraftServer server) {
@@ -94,10 +114,18 @@ public final class WorkspaceManager {
             MinecraftServer server, RepoManager repositories, WorkspaceLayout layout,
             DimensionMetadata dimensionMetadata
     ) {
+        this(server, repositories, layout, dimensionMetadata, null);
+    }
+
+    public WorkspaceManager(
+            MinecraftServer server, RepoManager repositories, WorkspaceLayout layout,
+            DimensionMetadata dimensionMetadata, BlockIgnoreStore blockIgnores
+    ) {
         this.server = Objects.requireNonNull(server, "server");
         this.repositories = Objects.requireNonNull(repositories, "repositories");
         this.layout = Objects.requireNonNull(layout, "layout");
         this.dimensionMetadata = dimensionMetadata;
+        this.blockIgnores = blockIgnores;
         Path stateFile = this.layout.stateFile().orElse(null);
         this.activeRepositoryFile = stateFile == null
                 ? null
@@ -281,6 +309,139 @@ public final class WorkspaceManager {
         }
         player.resetFallDistance();
         PlayerSelectionSync.selection().clear(player.getUUID());
+    }
+
+    /**
+     * Task 38 (GitHub issue #10): permanently delete a repository and
+     * everything git4mc persists for it.  Deletion is irreversible; the
+     * command/GUI callers gate it (operator permission plus an explicit
+     * confirmation) and run it on the server thread.
+     *
+     * <p>The removal is ordered so every failure before the final,
+     * inherently partial step leaves the repository intact and the whole
+     * operation retryable:</p>
+     *
+     * <ol>
+     *   <li><b>Player safety.</b> No player may be inside any dimension the
+     *       repository occupies — its pool dimension and/or the legacy shared
+     *       workspace dimension.  Deletion blocks with an explicit
+     *       &ldquo;exit first&rdquo; message instead of relocating players who
+     *       never asked to move; the region clear below also refuses a region
+     *       containing a player.</li>
+     *   <li><b>Pool region.</b> A pool-assigned repository's region blocks are
+     *       cleared so its pool slot becomes reusable.  Pool dimensions are
+     *       bundled, always-loaded vanilla dimensions which cannot be unloaded
+     *       while the server runs, so residual region chunks remain on disk;
+     *       the logical deletion is authoritative.</li>
+     *   <li><b>Logical state.</b> The metadata entry (pool index and display
+     *       icon), the block ignore list, the server-global active selection,
+     *       and stale runtime per-player selections pointing at the deleted
+     *       repository are cleared.  Each store persists atomically and rolls
+     *       its in-memory state back when the persist fails, and every clear
+     *       is idempotent, so a failed clear is retried by the next delete
+     *       attempt without manual repair.</li>
+     *   <li><b>Git data.</b> The repository directory — Git history, refs,
+     *       releases, and the working-tree {@code build.snapshot} — is deleted
+     *       last, via {@link RepoManager#deleteRepository(String)}.  A failed
+     *       recursive delete is inherently partial: the error propagates and
+     *       any residual directory below the repository root must be removed
+     *       manually.</li>
+     * </ol>
+     *
+     * <p>A legacy shared-workspace assignment is deliberately <em>not</em>
+     * released and its region is deliberately <em>not</em> cleared: the shared
+     * dimension serves every legacy repository, this release is intentionally
+     * incompatible with old shared-workspace saves, and keeping the slot
+     * mapping prevents the residual region from ever being reassigned over an
+     * uncleared build.  The residual blocks are inert — no metadata maps them
+     * to any repository — and the documented deletion contract for a legacy
+     * repository is the git data plus the logical entries only.</p>
+     *
+     * @throws com.sassobullo.git4mc.repo.RepoException if the repository does
+     *         not exist or the directory deletion fails
+     * @throws IllegalStateException if a player is inside one of the
+     *         repository's dimensions or its pool region cannot be cleared
+     */
+    public void deleteRepository(String repository) {
+        requireServerThread();
+        String validRepository = RepoManager.validateRepositoryName(repository);
+        // Fail before any mutation when the repository does not exist.
+        repositories.openRepository(validRepository);
+
+        Optional<DimensionMetadata.Entry> entry = dimensionMetadata == null
+                ? Optional.empty()
+                : dimensionMetadata.entryIfPresent(validRepository);
+        OptionalInt legacySlot = layout.slotIfAssigned(validRepository);
+
+        // 1. Player safety: nobody may be inside a dimension this repository
+        // occupies.  The check covers every online player, so an operator
+        // deleting the repository they stand in is blocked exactly like a
+        // delete targeting somebody else's occupied dimension.
+        if (entry.isPresent()) {
+            requireNoPlayersInDimension(validRepository, entry.get().dimensionId());
+        }
+        if (legacySlot.isPresent()) {
+            requireNoPlayersInDimension(validRepository, WorkspaceLayout.DIMENSION_ID);
+        }
+
+        // 2. Clear the pool region so the pool slot becomes reusable.  The
+        // clear loads the region chunks, refuses a region containing a player
+        // (ruled out by the check above), and discards non-player entities.
+        if (entry.isPresent()) {
+            DimensionMetadata.Entry poolEntry = entry.get();
+            ServerLevel level = poolLevel(poolEntry.dimensionId());
+            BuildSnapshot.clearRegion(level, poolEntry.bounds().origin(), poolEntry.bounds().size());
+        }
+
+        // 3. Logical state.  Every clear is idempotent and rolls its
+        // in-memory state back on a persist failure, so a failure here is
+        // reported and the next delete attempt retries cleanly.
+        if (dimensionMetadata != null) {
+            dimensionMetadata.clear(validRepository);
+        }
+        if (blockIgnores != null) {
+            blockIgnores.clear(validRepository);
+        }
+        if (validRepository.equals(activeRepository)) {
+            // The server-global default must never keep pointing at a deleted
+            // repository; console commands then require an explicit repository
+            // until the next select.
+            activateRepository(null);
+        }
+        // Runtime per-player selections pointing at the deleted repository are
+        // stale by definition (the repository no longer exists); clearing them
+        // keeps the task 27 invariant that a selection never claims a
+        // repository which is gone.
+        PlayerRepositorySelection selections = PlayerSelectionSync.selection();
+        for (Map.Entry<UUID, String> selection : selections.snapshot().entrySet()) {
+            if (validRepository.equals(selection.getValue())) {
+                selections.clear(selection.getKey());
+            }
+        }
+
+        // 4. Git data last: the irreversible step.  See the class contract
+        // above — every failure before this point leaves the repository intact
+        // and retryable.
+        repositories.deleteRepository(validRepository);
+    }
+
+    /**
+     * Task 38 (GitHub issue #10): the delete player-safety check.  Every
+     * online player is compared against the repository's dimension ID; any
+     * match aborts the delete with an explicit exit-first message naming the
+     * player and the dimension instead of relocating players who never asked
+     * to move.
+     */
+    private void requireNoPlayersInDimension(String repository, Identifier dimensionId) {
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            ServerLevel level = player.level();
+            if (level != null && dimensionId.equals(level.dimension().identifier())) {
+                throw new IllegalStateException("Cannot delete repository '" + repository
+                        + "': player " + player.getName().getString() + " is inside its dimension "
+                        + dimensionId + "; have them exit first (for example with /git4mc overworld)"
+                        + " — deletion refuses to remove a dimension that still holds players");
+            }
+        }
     }
 
     private DimensionMetadata requireDimensionMetadata() {
@@ -603,7 +764,54 @@ public final class WorkspaceManager {
         requireContentOperationsSupported(validRepository);
         WorkspaceLayout.Region region = existingRegion(validRepository);
         ServerLevel level = workspaceLevel();
-        return BuildSnapshot.capture(level, region);
+        // Task 30 (GitHub issue #1): the repository's ignored blocks join the
+        // capture exclusion list, so new snapshots — and therefore commits,
+        // releases, and workspace exports — omit them while the live world
+        // keeps them.  Older snapshots still contain the ignored blocks and
+        // restore normally: the filter applies to captures only.
+        return BuildSnapshot.capture(level, region, resolveIgnoredBlocks(level, validRepository));
+    }
+
+    /**
+     * Task 30 (GitHub issue #1): resolves the repository's ignored block
+     * identifiers to registry blocks for the capture exclusion list.  An
+     * identifier which no longer resolves (removed or renamed by a data pack
+     * or mod change) is skipped with a warning instead of failing the capture:
+     * the ignore list is capture policy, and one stale entry must not wedge
+     * every commit of the repository.
+     */
+    private List<Block> resolveIgnoredBlocks(ServerLevel level, String repository) {
+        if (blockIgnores == null) {
+            return List.of();
+        }
+        List<String> ignoredIds = blockIgnores.ignoredBlocks(repository);
+        if (ignoredIds.isEmpty()) {
+            return List.of();
+        }
+        HolderGetter<Block> blocks = level.registryAccess()
+                .lookupOrThrow(Registries.BLOCK);
+        List<Block> resolved = new ArrayList<>(ignoredIds.size());
+        for (String blockId : ignoredIds) {
+            final Identifier identifier;
+            try {
+                identifier = Identifier.tryParse(blockId);
+            } catch (RuntimeException e) {
+                Git4Mc.LOGGER.warn("Repository '{}' ignores an unparseable block id '{}'; "
+                        + "skipping it during capture", repository, blockId);
+                continue;
+            }
+            Block block = identifier == null ? null : blocks
+                    .get(ResourceKey.create(Registries.BLOCK, identifier))
+                    .map(holder -> holder.value())
+                    .orElse(null);
+            if (block == null) {
+                Git4Mc.LOGGER.warn("Repository '{}' ignores unresolvable block id '{}'; "
+                        + "skipping it during capture", repository, blockId);
+                continue;
+            }
+            resolved.add(block);
+        }
+        return List.copyOf(resolved);
     }
 
     /**

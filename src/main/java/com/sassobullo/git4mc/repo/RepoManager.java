@@ -2,15 +2,20 @@ package com.sassobullo.git4mc.repo;
 
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.errors.GitAPIException;
+import org.eclipse.jgit.lib.PersonIdent;
 
 import java.io.IOException;
 import java.nio.file.DirectoryStream;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.function.Consumer;
@@ -190,6 +195,62 @@ public final class RepoManager {
         }
     }
 
+    /**
+     * Task 38 (GitHub issue #10): permanently deletes a repository's
+     * directory — its Git data (including history, refs, and releases), its
+     * working-tree {@code build.snapshot}, and every other file below
+     * {@code root/<name>} — recursively and irreversibly.  The caller is
+     * responsible for the confirmation and safety checks a delete needs
+     * (operator permission, explicit confirmation, players relocated or
+     * blocked); this method only removes the repository directory.  Deleting
+     * a repository which does not exist — or whose directory holds no Git
+     * data — fails explicitly and changes nothing.
+     *
+     * @throws RepoException if the repository does not exist or the deletion
+     *         fails partway (the directory may then be partially removed;
+     *         the failure propagates so the caller reports it)
+     */
+    public void deleteRepository(String name) {
+        String validName = validateRepositoryName(name);
+        synchronized (mutex) {
+            Path directory = repositoryDirectory(validName);
+            if (!Files.isDirectory(directory) || !Files.exists(directory.resolve(".git"))) {
+                throw new RepoException("Repository does not exist: " + validName);
+            }
+            try {
+                deleteDirectoryRecursively(directory);
+            } catch (IOException e) {
+                throw new RepoException("Could not delete repository '" + validName + "'", e);
+            }
+        }
+    }
+
+    /**
+     * Deletes a directory tree bottom-up.  Symlinks are never followed
+     * (the default {@link java.nio.file.FileVisitOption} set), so a link
+     * inside a repository is removed as a link and its target survives.
+     */
+    private static void deleteDirectoryRecursively(Path directory) throws IOException {
+        Files.walkFileTree(directory, new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs)
+                    throws IOException {
+                Files.delete(file);
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult postVisitDirectory(Path dir, IOException exc)
+                    throws IOException {
+                if (exc != null) {
+                    throw exc;
+                }
+                Files.delete(dir);
+                return FileVisitResult.CONTINUE;
+            }
+        });
+    }
+
     /** Opens and verifies a repository, returning its immutable description. */
     public RepoInfo openRepository(String name) {
         String validName = validateRepositoryName(name);
@@ -249,6 +310,15 @@ public final class RepoManager {
         return snapshotStore.commitSnapshot(repo, message, data);
     }
 
+    /**
+     * Task 32: commits with an explicit acting identity (author and
+     * committer). A {@code null} author records the server identity, exactly
+     * like the three-argument form.
+     */
+    public CommitInfo commitSnapshot(String repo, String message, byte[] data, PersonIdent author) {
+        return snapshotStore.commitSnapshot(repo, message, data, author);
+    }
+
     public CommitInfo checkout(String repo, String ref) {
         return snapshotStore.checkout(repo, ref);
     }
@@ -263,6 +333,11 @@ public final class RepoManager {
 
     public List<CommitInfo> log(String repo) {
         return snapshotStore.log(repo);
+    }
+
+    /** Task 34: the current HEAD commit, empty for a commit-less repository. */
+    public Optional<CommitInfo> headCommit(String repo) {
+        return snapshotStore.headCommit(repo);
     }
 
     public ReleaseInfo createRelease(String repo, String releaseName, String message) {

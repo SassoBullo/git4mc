@@ -27,6 +27,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
 
@@ -149,14 +150,40 @@ public final class SnapshotStore {
      * Writes, stages, and commits a snapshot. An empty commit is allowed so
      * that calling this method always has well-defined commit semantics even
      * when the bytes are unchanged.
+     *
+     * <p>Task 31: the message may span multiple lines — the prompt flows
+     * compose a subject, a blank line, and an optional description into one
+     * message. {@link #requireCommitMessage} still rejects a null or blank
+     * message, and the subject (the first line, shown by commit listings) is
+     * what the prompt flows guarantee to be non-blank.</p>
+     *
+     * <p>Task 32: the three-argument form records the server identity (git
+     * config with the {@code git4mc} fallback); player commits use
+     * {@link #commitSnapshot(String, String, byte[], PersonIdent)} with the
+     * acting player's identity.</p>
      */
     public CommitInfo commitSnapshot(String repo, String message, byte[] data) {
+        return commitSnapshot(repo, message, data, null);
+    }
+
+    /**
+     * As {@link #commitSnapshot(String, String, byte[])}, but records
+     * {@code author} as both the commit author and committer. A {@code null}
+     * author selects the server identity (task 32): configured git
+     * {@code user.name}/{@code user.email} when present, otherwise the
+     * {@code git4mc}/{@code git4mc@localhost} fallback. Player commits pass
+     * the acting player's {@link PersonIdent} so history shows who made the
+     * commit; existing commits are never rewritten.
+     *
+     * @param author the acting identity (author and committer), or {@code null} for the server identity
+     */
+    public CommitInfo commitSnapshot(String repo, String message, byte[] data, PersonIdent author) {
         String validMessage = requireCommitMessage(message);
         Objects.requireNonNull(data, "data");
         return withGit(repo, git -> {
             writeSnapshotFile(workTree(git), data);
             git.add().addFilepattern(SNAPSHOT_FILE).call();
-            PersonIdent identity = identity(git.getRepository());
+            PersonIdent identity = author != null ? author : identity(git.getRepository());
             RevCommit commit = git.commit()
                     .setMessage(validMessage)
                     .setAuthor(identity)
@@ -266,6 +293,25 @@ public final class SnapshotStore {
                 return List.copyOf(commits);
             } catch (NoHeadException e) {
                 return List.of();
+            }
+        });
+    }
+
+    /**
+     * Task 34: resolves the current HEAD commit through {@code Constants.HEAD}
+     * for marking it in commit listings. An initialized repository with no
+     * commits has no HEAD; that case returns empty instead of failing, so a
+     * commit-less repository never errors.
+     */
+    public Optional<CommitInfo> headCommit(String repo) {
+        return withGit(repo, git -> {
+            Repository repository = git.getRepository();
+            ObjectId head = repository.resolve(Constants.HEAD);
+            if (head == null) {
+                return Optional.empty();
+            }
+            try (RevWalk walk = new RevWalk(repository)) {
+                return Optional.of(commitInfo(walk.parseCommit(head)));
             }
         });
     }
@@ -410,6 +456,10 @@ public final class SnapshotStore {
      * Uses configured user information when available and a local fallback
      * otherwise. This keeps commits and annotated tags usable on a fresh
      * server installation without requiring a global Git config file.
+     *
+     * <p>Task 32: this is the server identity used for console/non-player
+     * commits (and annotated taggers). Player commits pass their own
+     * {@link PersonIdent} instead.</p>
      */
     private static PersonIdent identity(Repository repository) {
         String name = repository.getConfig().getString("user", null, "name");

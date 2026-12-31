@@ -25,6 +25,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntitySpawnRequest;
 import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.Container;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -69,6 +70,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -383,6 +385,129 @@ class BuildSnapshotTest {
         assertTrue(tag.getList("blocks").orElseThrow().getCompound(0).orElseThrow()
                 .contains("nbt"));
         assertDoesNotThrow(() -> BuildSnapshot.validateStructure(tag, size));
+    }
+
+    @Test
+    void captureOfUnchangedWorldIsByteIdenticalWhenOnlyEntityRuntimeStateChanges()
+            throws IOException {
+        // Task 36 (issue #8): status re-captures the workspace and compares
+        // the bytes with the last commit.  Entity runtime state which ticks
+        // every tick (motion, fire, air, portal cooldown, ...) must not make
+        // two captures of an unchanged world differ, or the tree would
+        // report uncommitted changes forever.
+        BlockPos origin = BlockPos.ZERO;
+        Vec3i size = new Vec3i(2, 2, 2);
+        RestoreTestWorld world = new RestoreTestWorld();
+        // fillFromWorld scans entities with getEntitiesOfClass; emulate the
+        // same live-entity scan the getEntities stub already provides.
+        doAnswer(invocation -> {
+            AABB queryBounds = invocation.getArgument(1);
+            Predicate<? super Entity> predicate = invocation.getArgument(2);
+            List<Entity> matched = new ArrayList<>();
+            for (Entity entity : world.liveEntities) {
+                if (predicate.test(entity) && queryBounds.intersects(entity.getBoundingBox())) {
+                    matched.add(entity);
+                }
+            }
+            return matched;
+        }).when(world.level).getEntitiesOfClass(
+                any(Class.class), any(AABB.class), any(Predicate.class));
+
+        Level source = entityLevel();
+        EntitySpawnRequest request = new EntitySpawnRequest(EntitySpawnReason.STRUCTURE, true);
+        Entity zombie = EntityTypes.ZOMBIE.create(source, request);
+        assertNotNull(zombie);
+        zombie.setPos(0.5, 0, 0.5);
+        world.liveEntities.add(zombie);
+
+        byte[] first = BuildSnapshot.capture(world.level, origin, size);
+        // The entity must really be captured, or the test would be vacuous.
+        assertEquals(1, BuildSnapshot.readTag(first).getList("entities").orElseThrow().size());
+
+        // Simulate entity ticking without any world change: these are
+        // exactly the per-tick runtime state the capture must normalize
+        // away (Entity.saveWithoutId writes all four keys verbatim).
+        zombie.setDeltaMovement(0.3, -0.08, 0.2);
+        zombie.igniteForTicks(100);
+        zombie.setAirSupply(120);
+        zombie.setPortalCooldown(90);
+
+        byte[] second = BuildSnapshot.capture(world.level, origin, size);
+        assertArrayEquals(first, second);
+
+        // The normalized bytes must still restore: the restore's entity
+        // validation loads them, and the zombie lands in the destination.
+        RestoreTestWorld destination = new RestoreTestWorld();
+        BuildSnapshot.restore(destination.level, origin, size, second);
+        assertEquals(1, destination.insertedRoots.size());
+        assertSame(EntityTypes.ZOMBIE, destination.insertedRoots.get(0).getType());
+    }
+
+    @Test
+    void normalizeCapturedEntitiesStripsPerTickRuntimeStateRecursively() {
+        // Task 36 (issue #8): the per-tick keys of every entity type —
+        // Entity.saveWithoutId runtime state, the AgeableMob/ItemEntity/
+        // ExperienceOrb age counters, and the AbstractArrow flight counters
+        // — are stripped at the root AND inside nested passenger NBT,
+        // while everything identifying the build survives.
+        CompoundTag riderNbt = new CompoundTag();
+        riderNbt.putString("id", "minecraft:item");
+        riderNbt.putShort("Age", (short) 3400);
+        riderNbt.putShort("life", (short) 120);
+        riderNbt.putByte("shake", (byte) 7);
+        riderNbt.putDouble("fall_distance", 3.5);
+        riderNbt.putString("CustomName", "kept");
+
+        CompoundTag rootNbt = new CompoundTag();
+        rootNbt.putString("id", "minecraft:zombie");
+        rootNbt.put("Motion", doubleList(0.3, -0.08, 0.2));
+        rootNbt.putShort("Fire", (short) 100);
+        rootNbt.putBoolean("HasVisualFire", true);
+        rootNbt.putShort("Air", (short) 120);
+        rootNbt.putBoolean("OnGround", true);
+        rootNbt.putInt("PortalCooldown", 90);
+        rootNbt.putInt("invulnerable_time", 15);
+        rootNbt.putInt("TicksFrozen", 30);
+        rootNbt.putInt("Age", -20000);
+        rootNbt.putInt("ForcedAge", 10);
+        rootNbt.putBoolean("AgeLocked", false);
+        rootNbt.putDouble("fall_distance", 1.5);
+        rootNbt.putString("UUID", "01020304-0506-0708-090a-0b0c0d0e0f10");
+        rootNbt.putDouble("Health", 20.0);
+        ListTag passengers = new ListTag();
+        passengers.add(riderNbt);
+        rootNbt.put("Passengers", passengers);
+
+        CompoundTag tag = new CompoundTag();
+        ListTag entities = new ListTag();
+        entities.add(entityInfo(0.5, 0, 0.5, rootNbt));
+        tag.put("entities", entities);
+        // A tag without entity records must pass through untouched.
+        BuildSnapshot.normalizeCapturedEntities(new CompoundTag());
+
+        BuildSnapshot.normalizeCapturedEntities(tag);
+
+        CompoundTag normalizedRoot = tag.getList("entities").orElseThrow()
+                .getCompound(0).orElseThrow().getCompound("nbt").orElseThrow();
+        for (String key : List.of("Motion", "Fire", "HasVisualFire", "Air", "OnGround",
+                "PortalCooldown", "invulnerable_time", "TicksFrozen",
+                "Age", "ForcedAge", "AgeLocked", "life", "shake", "fall_distance")) {
+            assertFalse(normalizedRoot.contains(key), key + " must be normalized away");
+        }
+        assertEquals("minecraft:zombie", normalizedRoot.getString("id").orElseThrow());
+        assertEquals("01020304-0506-0708-090a-0b0c0d0e0f10",
+                normalizedRoot.getString("UUID").orElseThrow());
+        assertEquals(20.0, normalizedRoot.getDouble("Health").orElseThrow());
+        // The passenger tree survives, with its own volatile state stripped.
+        ListTag normalizedPassengers = normalizedRoot.getList("Passengers").orElseThrow();
+        assertEquals(1, normalizedPassengers.size());
+        CompoundTag normalizedRider = normalizedPassengers.getCompound(0).orElseThrow();
+        for (String key : List.of("Age", "life", "shake", "fall_distance")) {
+            assertFalse(normalizedRider.contains(key),
+                    key + " must be normalized away inside passengers");
+        }
+        assertEquals("minecraft:item", normalizedRider.getString("id").orElseThrow());
+        assertEquals("kept", normalizedRider.getString("CustomName").orElseThrow());
     }
 
     @Test
@@ -790,6 +915,175 @@ class BuildSnapshotTest {
     }
 
     @Test
+    void clearRegionSweepsSideEffectEntitiesSpawnedByBlockWrites() {
+        // GitHub issue #5: a block write can spawn entities as a vanilla
+        // side effect — removing a support block makes the redstone wire
+        // above it drop its item synchronously through neighbor updates,
+        // for example. Those spawns happen after the entity sweep which
+        // precedes the writes, so the clear sweeps side-effect debris after
+        // its writes and the region is left empty of non-player entities.
+        BlockPos origin = new BlockPos(0, 64, 0);
+        Vec3i size = new Vec3i(4, 4, 4);
+        RestoreTestWorld world = new RestoreTestWorld();
+        world.blocks.put(origin, Blocks.DIRT.defaultBlockState());
+
+        Level creationLevel = entityLevel();
+        bindItemComponents(Items.REDSTONE);
+        ItemEntity debris = new ItemEntity(
+                creationLevel, 1.5, 64.5, 1.5, new ItemStack(Items.REDSTONE));
+        assertFalse(debris.isRemoved());
+        // Emulate the drop: the air write which removes the support block
+        // spawns the item entity into the level after the pre-write sweep.
+        world.onBlockWrite = (pos, state) -> {
+            if (pos.equals(origin) && state.isAir()) {
+                world.liveEntities.add(debris);
+            }
+        };
+
+        BuildSnapshot.clearRegion(world.level, origin, size);
+
+        // The side-effect debris spawned by the block write was swept.
+        assertTrue(debris.isRemoved());
+        assertTrue(BuildSnapshot.isExactVanillaAir(world.blocks.get(origin)));
+    }
+
+    @Test
+    void restoreSweepsSideEffectDebrisAndKeepsSnapshotEntities() throws IOException {
+        // GitHub issue #5: the placement writes of a restore can spawn
+        // side-effect entities too. The restore sweeps them once the
+        // destination state is in place, while the snapshot's own entities —
+        // which it deliberately places — survive the sweep.
+        BlockPos origin = new BlockPos(0, 64, 0);
+        Vec3i size = new Vec3i(4, 4, 4);
+
+        Level creationLevel = entityLevel();
+        EntitySpawnRequest request = new EntitySpawnRequest(EntitySpawnReason.STRUCTURE, true);
+        Entity snapshotZombie = EntityTypes.ZOMBIE.create(creationLevel, request);
+        assertNotNull(snapshotZombie);
+        UUID zombieId = UUID.randomUUID();
+        snapshotZombie.setUUID(zombieId);
+        snapshotZombie.setPos(1.5, 1, 1.5);
+
+        CompoundTag tag = structureTag(size,
+                List.of(stateTag(Blocks.STONE)),
+                List.of(blockRecord(0, 0, 0, 0, null)));
+        ListTag entities = new ListTag();
+        entities.add(entityInfo(1.5, 1, 1.5, saveEntity(snapshotZombie, creationLevel)));
+        tag.put("entities", entities);
+        byte[] snapshot = encode(tag);
+
+        RestoreTestWorld world = new RestoreTestWorld();
+        bindItemComponents(Items.REDSTONE);
+        ItemEntity debris = new ItemEntity(
+                creationLevel, 2.5, 65, 2.5, new ItemStack(Items.REDSTONE));
+        assertFalse(debris.isRemoved());
+        // Emulate a side-effect spawn of the placement write: the stone
+        // placement triggers a vanilla side effect which drops an item.
+        world.onBlockWrite = (pos, state) -> {
+            if (state.is(Blocks.STONE)) {
+                world.liveEntities.add(debris);
+            }
+        };
+
+        BuildSnapshot.restore(world.level, origin, size, snapshot);
+
+        // The snapshot's entity was deliberately placed and survived the
+        // post-restore sweep with its UUID intact.
+        assertEquals(1, world.insertedRoots.size());
+        Entity restored = world.insertedRoots.get(0);
+        assertEquals(zombieId, restored.getUUID());
+        assertFalse(restored.isRemoved());
+        // The side-effect debris spawned by the placement write was swept.
+        assertTrue(debris.isRemoved());
+        assertEquals(Blocks.STONE.defaultBlockState(), world.blocks.get(origin));
+    }
+
+    @Test
+    void rollbackSweepKeepsBackupEntitiesAndDiscardsSideEffectDebris() throws IOException {
+        // GitHub issue #5: the rollback writes of a failed restore can spawn
+        // side-effect entities too. The rollback sweeps them with the
+        // backup's entity UUIDs as the expected set, so the backed-up
+        // entities which it deliberately re-places survive while the debris
+        // does not.
+        BlockPos origin = new BlockPos(0, 64, 0);
+        Vec3i size = new Vec3i(4, 4, 4);
+
+        Level creationLevel = entityLevel();
+        EntitySpawnRequest request = new EntitySpawnRequest(EntitySpawnReason.STRUCTURE, true);
+        Entity backupZombie = EntityTypes.ZOMBIE.create(creationLevel, request);
+        assertNotNull(backupZombie);
+        UUID zombieId = UUID.randomUUID();
+        backupZombie.setUUID(zombieId);
+        backupZombie.setPos(2.5, 65, 2.5);
+
+        RestoreTestWorld world = new RestoreTestWorld();
+        BlockPos backupBlock = new BlockPos(1, 64, 1);
+        world.blocks.put(backupBlock, Blocks.DIRT.defaultBlockState());
+        world.liveEntities.add(backupZombie);
+        // The backup capture scans entities with getEntitiesOfClass; emulate
+        // the same live-entity scan the getEntities stub already provides so
+        // the backup really contains the zombie.
+        doAnswer(invocation -> {
+            AABB queryBounds = invocation.getArgument(1);
+            Predicate<? super Entity> predicate = invocation.getArgument(2);
+            List<Entity> matched = new ArrayList<>();
+            for (Entity entity : world.liveEntities) {
+                if (predicate.test(entity) && queryBounds.intersects(entity.getBoundingBox())) {
+                    matched.add(entity);
+                }
+            }
+            return matched;
+        }).when(world.level).getEntitiesOfClass(
+                any(Class.class), any(AABB.class), any(Predicate.class));
+
+        // A placement write which the world rejects fails the post-placement
+        // verification and triggers the rollback. The position is air in the
+        // world, so the clear never writes there and the rejection only hits
+        // the placement.
+        BlockPos rejectedPlacement = new BlockPos(2, 64, 2);
+        world.rejectedWrites.add(rejectedPlacement);
+        CompoundTag tag = structureTag(size,
+                List.of(stateTag(Blocks.STONE)),
+                List.of(blockRecord(2, 0, 2, 0, null)));
+        byte[] snapshot = encode(tag);
+
+        bindItemComponents(Items.REDSTONE);
+        ItemEntity debris = new ItemEntity(
+                creationLevel, 3.5, 65, 3.5, new ItemStack(Items.REDSTONE));
+        assertFalse(debris.isRemoved());
+        // Emulate a side-effect spawn of the rollback's placement write: the
+        // backup's dirt placement triggers a vanilla side effect which drops
+        // an item.
+        world.onBlockWrite = (pos, state) -> {
+            if (state.is(Blocks.DIRT)) {
+                world.liveEntities.add(debris);
+            }
+        };
+
+        IllegalStateException error = assertThrows(IllegalStateException.class,
+                () -> BuildSnapshot.restore(world.level, origin, size, snapshot));
+        assertTrue(error.getMessage().contains("does not match its serialized record"));
+        // The rollback itself succeeded, so no failure is suppressed.
+        assertEquals(0, error.getSuppressed().length);
+
+        // The failed restore's clear discarded the pre-restore zombie; the
+        // rollback re-placed it from the backup with its UUID, and the
+        // rollback sweep kept it because the backup's UUID set marks it as
+        // deliberately re-placed.
+        assertTrue(backupZombie.isRemoved());
+        assertEquals(1, world.insertedRoots.size());
+        Entity restored = world.insertedRoots.get(0);
+        assertEquals(zombieId, restored.getUUID());
+        assertFalse(restored.isRemoved());
+        // The side-effect debris spawned by the rollback's writes was swept.
+        assertTrue(debris.isRemoved());
+        // The backup's block is back; the rejected placement never landed.
+        assertEquals(Blocks.DIRT.defaultBlockState(), world.blocks.get(backupBlock));
+        assertTrue(world.blocks.get(rejectedPlacement) == null
+                || world.blocks.get(rejectedPlacement).isAir());
+    }
+
+    @Test
     void validationFailureLeavesDestinationUntouched() throws IOException {
         BlockPos origin = new BlockPos(0, 64, 0);
         Vec3i size = new Vec3i(2, 2, 2);
@@ -1005,6 +1299,117 @@ class BuildSnapshotTest {
                 () -> BuildSnapshot.capture(world.level, origin, size));
         assertTrue(error.getMessage().contains("is not valid for"));
         assertTrue(error.getMessage().contains(origin.toShortString()));
+    }
+
+    @Test
+    void captureOmitsIgnoredBlocksAndTheirEntitiesButKeepsTheLiveWorld() throws IOException {
+        // Task 30 (GitHub issue #1): the ignore list is capture policy —
+        // the ignored blocks and their block entities are omitted from the
+        // new snapshot, while the live world keeps every block untouched.
+        BlockPos origin = new BlockPos(0, 64, 0);
+        Vec3i size = new Vec3i(2, 2, 2);
+        RestoreTestWorld world = new RestoreTestWorld();
+        BlockPos stonePos = origin;
+        BlockPos chestPos = origin.offset(1, 0, 0);
+        BlockPos dirtPos = origin.offset(0, 0, 1);
+        world.blocks.put(stonePos, Blocks.STONE.defaultBlockState());
+        BlockState chestState = Blocks.CHEST.defaultBlockState();
+        world.blocks.put(chestPos, chestState);
+        BlockEntity chest = ((EntityBlock) Blocks.CHEST).newBlockEntity(chestPos, chestState);
+        world.blockEntities.put(chestPos, chest);
+        world.blocks.put(dirtPos, Blocks.DIRT.defaultBlockState());
+
+        byte[] snapshot = BuildSnapshot.capture(world.level, origin, size,
+                List.of(Blocks.STONE, Blocks.CHEST));
+
+        CompoundTag sparse = BuildSnapshot.readTag(snapshot);
+        ListTag blocks = sparse.getList("blocks").orElseThrow();
+        ListTag palette = singlePaletteOf(sparse);
+        // Only the dirt record survives: the ignored stone and chest are
+        // omitted, and the chest's block entity is not captured with it.
+        assertNull(blockAt(blocks, palette, 0, 0, 0));
+        assertNull(blockAt(blocks, palette, 1, 0, 0));
+        assertEquals(Blocks.DIRT, blockAt(blocks, palette, 0, 0, 1));
+        Set<Block> paletteBlocks = new HashSet<>();
+        for (Tag entry : palette) {
+            paletteBlocks.add(NbtUtils.readBlockState(
+                    BuiltInRegistries.BLOCK, (CompoundTag) entry).getBlock());
+        }
+        assertFalse(paletteBlocks.contains(Blocks.STONE));
+        assertFalse(paletteBlocks.contains(Blocks.CHEST));
+
+        // The live world keeps everything: the ignore list never touches it.
+        assertEquals(Blocks.STONE.defaultBlockState(), world.blocks.get(stonePos));
+        assertEquals(chestState, world.blocks.get(chestPos));
+        assertSame(chest, world.blockEntities.get(chestPos));
+        assertEquals(Blocks.DIRT.defaultBlockState(), world.blocks.get(dirtPos));
+    }
+
+    @Test
+    void ignoredCaptureExemptsBlockEntitiesOnIgnoredStates() {
+        // Cave air cannot host a block entity, so a stray chest entity there
+        // makes every capture fail with an actionable error — unless the
+        // cave-air position is ignored: the entity is then not captured, so
+        // it cannot make the snapshot unrestorable and the capture proceeds.
+        BlockPos origin = new BlockPos(0, 64, 0);
+        Vec3i size = new Vec3i(2, 2, 2);
+        RestoreTestWorld world = new RestoreTestWorld();
+        world.blocks.put(origin, Blocks.CAVE_AIR.defaultBlockState());
+        BlockEntity stray = ((EntityBlock) Blocks.CHEST).newBlockEntity(
+                origin, Blocks.CHEST.defaultBlockState());
+        world.blockEntities.put(origin, stray);
+
+        assertThrows(IllegalStateException.class,
+                () -> BuildSnapshot.capture(world.level, origin, size));
+
+        byte[] snapshot = assertDoesNotThrow(() -> BuildSnapshot.capture(
+                world.level, origin, size, List.of(Blocks.CAVE_AIR)));
+        // The ignored cave air is omitted like any other ignored block, so
+        // the stray entity has no record to ride on.
+        CompoundTag sparse = BuildSnapshot.readTag(snapshot);
+        assertTrue(sparse.getList("blocks").orElseThrow().isEmpty());
+        // The live world is untouched.
+        assertEquals(Blocks.CAVE_AIR.defaultBlockState(), world.blocks.get(origin));
+        assertSame(stray, world.blockEntities.get(origin));
+    }
+
+    @Test
+    void ignoreListOnlyAffectsNewCapturesWhileOldSnapshotsStillRestore() throws IOException {
+        // Task 30 (GitHub issue #1): the .gitignore semantics — the ignore
+        // list changes what new captures record, but a snapshot committed
+        // before the rule still restores the ignored blocks.
+        BlockPos origin = new BlockPos(0, 64, 0);
+        Vec3i size = new Vec3i(2, 2, 2);
+        RestoreTestWorld source = new RestoreTestWorld();
+        BlockPos stonePos = origin;
+        BlockPos dirtPos = origin.offset(1, 0, 0);
+        source.blocks.put(stonePos, Blocks.STONE.defaultBlockState());
+        source.blocks.put(dirtPos, Blocks.DIRT.defaultBlockState());
+
+        // The committed snapshot predates the ignore rule: it holds the stone.
+        byte[] committed = BuildSnapshot.capture(source.level, origin, size);
+
+        // The repository now ignores stone; the next capture omits it while
+        // the live world keeps it.
+        byte[] next = BuildSnapshot.capture(source.level, origin, size, List.of(Blocks.STONE));
+        CompoundTag nextSparse = BuildSnapshot.readTag(next);
+        assertNull(blockAt(nextSparse.getList("blocks").orElseThrow(),
+                singlePaletteOf(nextSparse), 0, 0, 0));
+        assertEquals(Blocks.STONE.defaultBlockState(), source.blocks.get(stonePos));
+
+        // The old snapshot still restores the ignored block.
+        RestoreTestWorld destination = new RestoreTestWorld();
+        BuildSnapshot.restore(destination.level, origin, size, committed);
+        assertEquals(Blocks.STONE.defaultBlockState(), destination.blocks.get(stonePos));
+        assertEquals(Blocks.DIRT.defaultBlockState(), destination.blocks.get(dirtPos));
+
+        // A restore of the new capture leaves the ignored position as exact
+        // vanilla air: omission means the capture no longer records it.
+        RestoreTestWorld fresh = new RestoreTestWorld();
+        fresh.blocks.put(stonePos, Blocks.DIRT.defaultBlockState());
+        BuildSnapshot.restore(fresh.level, origin, size, next);
+        assertTrue(BuildSnapshot.isExactVanillaAir(fresh.blocks.get(stonePos)));
+        assertEquals(Blocks.DIRT.defaultBlockState(), fresh.blocks.get(dirtPos));
     }
 
     @Test
@@ -1883,6 +2288,16 @@ class BuildSnapshotTest {
          * reports success.
          */
         boolean dropPassengerInsertions;
+        /**
+         * Invoked after every successful block write which changes a block,
+         * with the written position and the landed state.  A test emulates
+         * the vanilla side-effect entity spawns of a block write — a dropped
+         * item from a replaced redstone wire, a scheduled falling block, ...
+         * — by registering the spawned entity through {@link #liveEntities}
+         * here, so the post-write sweeps of a clear, a restore, and a
+         * rollback can be observed faithfully.
+         */
+        java.util.function.BiConsumer<BlockPos, BlockState> onBlockWrite = (pos, state) -> { };
         /** Whether block writes emulate LevelChunk.setBlockState's entity lifecycle. */
         final boolean autoCreateBlockEntities;
         final ServerLevel level;
@@ -2023,10 +2438,15 @@ class BuildSnapshotTest {
             }
             if (dropPassengerInsertions) {
                 registeredEntities.put(root.getId(), root);
+                liveEntities.add(root);
             } else {
                 for (Entity member : tree) {
                     registeredEntities.put(member.getId(), member);
                 }
+                // A successfully inserted tree is live in the level, so a
+                // region query observes it exactly like the real level does;
+                // the post-write sweeps must therefore see and keep it.
+                liveEntities.addAll(tree);
             }
             return true;
         }
@@ -2040,6 +2460,9 @@ class BuildSnapshotTest {
                 if (autoCreateBlockEntities) {
                     emulateBlockEntityLifecycle(pos, state);
                 }
+                // Vanilla side effects of a landed block write (entity
+                // spawns from neighbor updates and the like) happen here.
+                onBlockWrite.accept(pos.immutable(), state);
             }
             return true;
         }

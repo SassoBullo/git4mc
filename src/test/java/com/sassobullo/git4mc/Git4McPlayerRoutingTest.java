@@ -135,7 +135,9 @@ class Git4McPlayerRoutingTest {
                 Items.BOOK, Items.FIREWORK_ROCKET, Items.ANVIL, Items.REDSTONE,
                 Items.KNOWLEDGE_BOOK, Items.STRUCTURE_BLOCK, Items.GRASS_BLOCK,
                 Items.PAPER, Items.BARRIER, Items.LANTERN, Items.ENDER_PEARL,
-                Items.STRUCTURE_VOID, Items.ARROW);
+                Items.STRUCTURE_VOID, Items.ARROW,
+                // Task 38: the workspace menu now renders the delete action.
+                Items.TNT);
         BuiltInRegistries.ITEM.listElements()
                 .filter(reference -> menuItems.contains(reference.value()))
                 .forEach(reference -> reference.bindComponents(DataComponentMap.EMPTY));

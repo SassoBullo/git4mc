@@ -53,11 +53,13 @@ public final class Git4McGui {
     }
 
     /**
-     * Task 29: the bare-root and {@code gui}/{@code menu} entry point. A
-     * player inside an assigned pool repository dimension opens that
-     * repository's workspace menu directly; every other player sees the main
-     * menu. Both command names route through this one method, so their
-     * player behavior is identical.
+     * Task 29: the bare-root and {@code gui} entry point; task 39 removed
+     * the duplicate {@code menu} subcommand, so {@code gui} is the single
+     * GUI command. A player inside an assigned pool repository dimension
+     * opens that repository's workspace menu directly; every other player
+     * sees the main menu. Both command roots and the {@code gui}
+     * subcommand route through this one method, so their player behavior
+     * is identical.
      */
     public static void openRootMenu(
             ServerPlayer player, Git4McService service, CommandBuildContext buildContext
@@ -113,16 +115,18 @@ public final class Git4McGui {
                         sendStatus(p, service, resolved);
                         openWorkspace(p, service, buildContext, resolved);
                     });
-            action(menu, 14, item(Items.BOOK, "Commit history",
+            action(menu, 14, item(Items.BOOK, "Commit log",
                     "Browse and checkout commits"), service,
-                    p -> openHistory(p, service, buildContext,
+                    p -> openLog(p, service, buildContext,
                             Git4McCommands.resolvePlayerRepository(p, service)));
             action(menu, 15, item(Items.FIREWORK_ROCKET, "Releases",
                     "List and load local releases"), service,
                     p -> openReleases(p, service, buildContext,
                             Git4McCommands.resolvePlayerRepository(p, service)));
+            // Task 31: the commit action prompts for a subject and an
+            // optional description, mirroring the release action's lore.
             action(menu, 16, item(Items.ANVIL, "Commit workspace",
-                    "Enter a commit message in chat"), service,
+                    "Enter a commit subject and optional description in chat"), service,
                     p -> promptCommit(p, service, buildContext,
                             Git4McCommands.resolvePlayerRepository(p, service)));
             action(menu, 19, item(Items.REDSTONE, "Checkout ref",
@@ -231,9 +235,9 @@ public final class Git4McGui {
             action(menu, 11, item(Items.ANVIL, "Commit workspace",
                     "Capture and commit this repository"), service,
                     p -> promptCommit(p, service, buildContext, repository));
-            action(menu, 12, item(Items.BOOK, "Commit history",
+            action(menu, 12, item(Items.BOOK, "Commit log",
                     "Checkout a commit"), service,
-                    p -> openHistory(p, service, buildContext, repository));
+                    p -> openLog(p, service, buildContext, repository));
             action(menu, 13, item(Items.REDSTONE, "Checkout ref",
                     "Restore a commit, branch, or tag"), service,
                     p -> promptCheckout(p, service, buildContext, repository));
@@ -279,31 +283,157 @@ public final class Git4McGui {
                     p -> openRepositories(p, service, buildContext));
             action(menu, 23, item(Items.ARROW, "Main menu", "Back to Git4MC"), service,
                     p -> openMainMenu(p, service, buildContext));
+            // Task 30 (GitHub issue #1): the per-repository block ignore
+            // filter, mirroring the /git4mc ignore command subtree.
+            action(menu, 24, item(Items.BARRIER, "Block ignore filter",
+                    "Blocks new captures omit in '" + repository + "'"), service,
+                    p -> openBlockIgnores(p, service, buildContext, repository));
+            // Task 38 (GitHub issue #10): the user-facing overworld exit and
+            // the confirmed repository delete, mirroring the /git4mc
+            // overworld and /git4mc delete commands.
+            action(menu, 25, item(Items.GRASS_BLOCK, "Return to overworld",
+                    "Teleport to the overworld and clear the repository selection"), service,
+                    p -> {
+                        p.closeContainer();
+                        service.teleportToDefaultDestination(p);
+                        success(p, "Returned to the overworld; repository selection cleared.");
+                    });
+            action(menu, 26, item(Items.TNT, "Delete repository",
+                    "Permanently delete '" + repository + "': Git history, workspace,"
+                            + " and metadata",
+                    "Type the repository name in chat to confirm"), service,
+                    p -> promptDelete(p, service, buildContext, repository));
         });
     }
 
-    /** Opens a paginated commit history; clicking a commit checks it out. */
-    public static void openHistory(
+    /**
+     * Task 30 (GitHub issue #1): the block ignore filter menu.  Mirrors the
+     * {@code /git4mc ignore} command subtree: add validates the entered
+     * block at this GUI boundary and persists only the normalized registry
+     * ID (like the display-icon flow), remove deliberately skips the
+     * registry check so a stale entry stays removable, and clear resets the
+     * whole list.  Ignored blocks stay in the live world; only new captures
+     * omit them.
+     */
+    public static void openBlockIgnores(
+            ServerPlayer player, Git4McService service, CommandBuildContext buildContext, String repository
+    ) {
+        openMenu(player, service, "Ignored blocks: " + repository, 3, menu -> {
+            action(menu, 10, item(Items.WRITABLE_BOOK, "Ignore a block",
+                    "Enter e.g. minecraft:stone; new captures omit it"), service,
+                    p -> promptIgnoreAdd(p, service, buildContext, repository));
+            action(menu, 11, item(Items.PAPER, "List ignored blocks",
+                    "Show this repository's ignore list in chat"), service,
+                    p -> sendIgnoredBlocks(p, service, repository));
+            action(menu, 12, item(Items.REDSTONE, "Remove an ignored block",
+                    "Enter a stored block id; stale entries can be removed"), service,
+                    p -> promptIgnoreRemove(p, service, buildContext, repository));
+            action(menu, 13, item(Items.CHEST, "Clear all ignores",
+                    "New captures include every block again"), service,
+                    p -> {
+                        service.clearIgnoredBlocks(repository);
+                        success(p, "Cleared the block ignore list of '" + repository
+                                + "'; new captures include every block again.");
+                        openBlockIgnores(p, service, buildContext, repository);
+                    });
+            action(menu, 22, item(Items.ARROW, "Workspace", "Back to workspace actions"), service,
+                    p -> openWorkspace(p, service, buildContext, repository));
+            action(menu, 23, item(Items.CHEST, "Main menu", "Back to Git4MC"), service,
+                    p -> openMainMenu(p, service, buildContext));
+        });
+    }
+
+    private static void promptIgnoreAdd(
+            ServerPlayer player, Git4McService service, CommandBuildContext buildContext, String repository
+    ) {
+        prompt(player, service, "Block to ignore in '" + repository + "' (e.g. minecraft:stone)", text -> {
+            // Validate against the block registry at this GUI boundary and
+            // persist only the normalized block registry ID, like the
+            // display-icon flow: block-state properties are irrelevant to
+            // capture exclusion, so e.g. oak_stairs[facing=north] stores
+            // minecraft:oak_stairs.
+            String blockId = normalizeBlockId(buildContext, text);
+            service.addIgnoredBlock(repository, blockId);
+            success(player, "Ignoring " + blockId + " in '" + repository
+                    + "': new captures omit it; existing snapshots keep it.");
+            openBlockIgnores(player, service, buildContext, repository);
+        });
+    }
+
+    private static void promptIgnoreRemove(
+            ServerPlayer player, Git4McService service, CommandBuildContext buildContext, String repository
+    ) {
+        prompt(player, service, "Block to stop ignoring in '" + repository + "'", text -> {
+            // Deliberately no registry check: an entry whose block no longer
+            // resolves must still be removable so a stale ignore can be
+            // cleaned up without clearing the whole list.
+            String blockId = text.trim();
+            if (!service.ignoredBlocks(repository).contains(blockId)) {
+                success(player, "Repository '" + repository + "' does not ignore "
+                        + blockId + "; nothing to remove.");
+                return;
+            }
+            service.removeIgnoredBlock(repository, blockId);
+            success(player, "Stopped ignoring " + blockId + " in '" + repository
+                    + "'; new captures include it again.");
+            openBlockIgnores(player, service, buildContext, repository);
+        });
+    }
+
+    private static void sendIgnoredBlocks(ServerPlayer player, Git4McService service, String repository) {
+        List<String> ignored = service.ignoredBlocks(repository);
+        if (ignored.isEmpty()) {
+            success(player, "Repository '" + repository + "' ignores no blocks.");
+            return;
+        }
+        success(player, "Blocks ignored by captures in '" + repository + "':");
+        for (String blockId : ignored) {
+            player.sendSystemMessage(Component.literal(blockId).withStyle(ChatFormatting.GRAY));
+        }
+    }
+
+    /**
+     * Opens a paginated commit log; clicking a commit checks it out.
+     * Task 37 renamed this from the former {@code openHistory} to match
+     * the canonical {@code log} command terminology. Task 34 marks the
+     * current HEAD entry with a green name and a {@code (current HEAD)}
+     * lore line.
+     */
+    public static void openLog(
             ServerPlayer player, Git4McService service, CommandBuildContext buildContext, String repository
     ) {
         try {
+            // Task 34: resolve the HEAD id once. The log lists commits
+            // reachable from HEAD newest-first, but the id is compared
+            // explicitly so the marker never depends on the listing order.
+            // A commit-less repository has no HEAD and simply gets no
+            // marker (its empty list is reported below).
+            Optional<String> headId = service.headCommit(repository).map(CommitInfo::id);
             List<Entry> entries = new ArrayList<>();
             for (CommitInfo commit : service.log(repository)) {
-                entries.add(new Entry(item(Items.PAPER, shortId(commit.id()),
-                        firstLine(commit.message()),
-                        "Author: " + commit.author(),
-                        "Click to checkout and restore this commit"), p -> {
+                boolean head = headId.isPresent() && headId.get().equals(commit.id());
+                List<Component> lore = new ArrayList<>();
+                lore.add(GuiItems.text(firstLine(commit.message()), ChatFormatting.GRAY));
+                lore.add(GuiItems.text("Author: " + commit.author(), ChatFormatting.GRAY));
+                if (head) {
+                    lore.add(GuiItems.text("(current HEAD)", ChatFormatting.GREEN));
+                }
+                lore.add(GuiItems.text("Click to checkout and restore this commit", ChatFormatting.GRAY));
+                entries.add(new Entry(GuiItems.lore(Items.PAPER,
+                        GuiItems.text(shortId(commit.id()),
+                                head ? ChatFormatting.GREEN : ChatFormatting.YELLOW),
+                        lore), p -> {
                     checkoutRepository(service, repository, commit.id());
                     success(p, "Checked out " + shortId(commit.id()) + " in '" + repository + "'.");
-                    openHistory(p, service, buildContext, repository);
+                    openLog(p, service, buildContext, repository);
                 }));
             }
             if (entries.isEmpty()) {
                 entries.add(new Entry(item(Items.BARRIER, "No commits",
-                        "Commit the workspace before checking out history"), p -> {
+                        "Commit the workspace before checking out log entries"), p -> {
                 }));
             }
-            openPagedList(player, service, "History: " + repository, entries,
+            openPagedList(player, service, "Log: " + repository, entries,
                     p -> openWorkspace(p, service, buildContext, repository));
         } catch (RuntimeException e) {
             error(player, e);
@@ -346,7 +476,7 @@ public final class Git4McGui {
                     p -> exportSchematic(p, service, repository, "",
                             () -> openSchematics(p, service, buildContext, repository)));
             action(menu, 12, item(Items.BOOK, "Export a commit",
-                    "Choose a commit from history"), service,
+                    "Choose a commit from the log"), service,
                     p -> openCommitExports(p, service, buildContext, repository));
             action(menu, 14, item(Items.FIREWORK_ROCKET, "Export a release",
                     "Choose a release tag"), service,
@@ -494,14 +624,27 @@ public final class Git4McGui {
         });
     }
 
+    /**
+     * Task 31: mirrors {@link #promptRelease} (name &rarr; notes): ask for the
+     * commit subject first, then an optional description. {@code none}
+     * (case-insensitive) means no description; {@code -} / {@code cancel} at
+     * the description prompt aborts the whole commit (the subject is
+     * discarded, nothing is committed), exactly like the release-notes prompt.
+     */
     private static void promptCommit(
             ServerPlayer player, Git4McService service, CommandBuildContext buildContext, String repository
     ) {
-        prompt(player, service, "Commit message for '" + repository + "'", message -> {
-            byte[] snapshot = service.workspaceManager().captureWorkspace(repository);
-            CommitInfo result = service.repositories().commitSnapshot(repository, message, snapshot);
-            success(player, "Committed " + shortId(result.id()) + " in '" + repository + "'.");
-            openWorkspace(player, service, buildContext, repository);
+        prompt(player, service, "Commit message for '" + repository + "'", subject -> {
+            prompt(player, service, "Commit description ('none' for no description)", description -> {
+                byte[] snapshot = service.workspaceManager().captureWorkspace(repository);
+                // Task 32: the GUI commit flow is player-only, so it records
+                // the acting player as author/committer like the command flow.
+                CommitInfo result = service.repositories().commitSnapshot(repository,
+                        Git4McCommands.composeCommitMessage(subject, description), snapshot,
+                        Git4McCommands.playerIdentity(player));
+                success(player, "Committed " + shortId(result.id()) + " in '" + repository + "'.");
+                openWorkspace(player, service, buildContext, repository);
+            });
         });
     }
 
@@ -511,7 +654,7 @@ public final class Git4McGui {
         prompt(player, service, "Commit, branch, tag, or revision for '" + repository + "'", ref -> {
             checkoutRepository(service, repository, ref.trim());
             success(player, "Checked out '" + ref.trim() + "' and restored '" + repository + "'.");
-            openHistory(player, service, buildContext, repository);
+            openLog(player, service, buildContext, repository);
         });
     }
 
@@ -527,6 +670,33 @@ public final class Git4McGui {
                 openReleases(player, service, buildContext, repository);
             });
         });
+    }
+
+    /**
+     * Task 38 (GitHub issue #10): the GUI delete confirmation.  The player
+     * must type the repository's exact name in chat; a wrong name deletes
+     * nothing and says so, a blank answer is re-prompted, and {@code -} /
+     * {@code cancel} aborts through {@link Git4McTextInput} — the same
+     * contract as the {@code /git4mc delete} command flow.  On success the
+     * repository list reopens: the deleted repository is gone from it, and
+     * reopening the workspace menu for the deleted repository would fail.
+     */
+    private static void promptDelete(
+            ServerPlayer player, Git4McService service, CommandBuildContext buildContext, String repository
+    ) {
+        prompt(player, service, "Type '" + repository + "' to permanently delete repository '"
+                + repository + "' (Git history, workspace, and metadata); this cannot be undone",
+                answer -> {
+                    if (!answer.trim().equals(repository)) {
+                        error(player, new IllegalArgumentException("The typed name did not match '"
+                                + repository + "'; nothing was deleted."));
+                        return;
+                    }
+                    service.deleteRepository(repository);
+                    success(player, "Deleted repository '" + repository
+                            + "' and everything git4mc persisted for it.");
+                    openRepositories(player, service, buildContext);
+                });
     }
 
     private static void promptIcon(
@@ -592,6 +762,22 @@ public final class Git4McGui {
         }
     }
 
+    /**
+     * Task 30 (GitHub issue #1): the block-id boundary validator shared by
+     * the command and GUI ignore flows.  Parses block-state text against the
+     * registry and returns the normalized block registry ID (e.g.
+     * "minecraft:stone") — the value the ignore store persists.  Like the
+     * display-icon flow, block-state properties are dropped, so e.g.
+     * "oak_stairs[facing=north]" stores "minecraft:oak_stairs".  Text which
+     * does not resolve to a real block fails with {@link
+     * IllegalArgumentException}; the remove boundary deliberately does not
+     * use this helper so stale entries stay removable.
+     */
+    public static String normalizeBlockId(CommandBuildContext context, String text) {
+        Block block = parseBlock(context, text).getState().getBlock();
+        return BuiltInRegistries.BLOCK.getKey(block).toString();
+    }
+
     private static void checkoutRepository(Git4McService service, String repository, String ref) {
         service.checkoutRepository(repository, ref);
     }
@@ -640,9 +826,12 @@ public final class Git4McGui {
 
     private static String statusText(StatusInfo status) {
         if (status.isClean()) {
-            return "Working tree clean";
+            // Task 36 (issue #8): the GUI mirrors the command wording.
+            return "Nothing to commit";
         }
-        return "Uncommitted: " + String.join(", ", status.getUncommittedChanges());
+        // Task 36: list the changed paths and point at the commit command.
+        return "Uncommitted changes: " + String.join(", ", status.getUncommittedChanges())
+                + " — use /git4mc commit to save them";
     }
 
     private static String firstLine(String message) {

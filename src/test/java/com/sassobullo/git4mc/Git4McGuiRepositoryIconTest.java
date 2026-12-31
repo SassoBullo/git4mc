@@ -103,7 +103,9 @@ class Git4McGuiRepositoryIconTest {
                 Items.BOOK, Items.REDSTONE, Items.FIREWORK_ROCKET, Items.KNOWLEDGE_BOOK,
                 Items.STRUCTURE_BLOCK, Items.STRUCTURE_VOID, Items.ENDER_PEARL,
                 Items.GRASS_BLOCK, Items.ARROW, Items.BARRIER,
-                Blocks.STONE.asItem(), Blocks.OAK_STAIRS.asItem());
+                Blocks.STONE.asItem(), Blocks.OAK_STAIRS.asItem(),
+                // Task 38: the workspace menu now renders the delete action.
+                Items.TNT);
         BuiltInRegistries.ITEM.listElements()
                 .filter(reference -> menuItems.contains(reference.value()))
                 .forEach(reference -> reference.bindComponents(DataComponentMap.EMPTY));

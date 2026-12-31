@@ -5,7 +5,9 @@ import org.eclipse.jgit.errors.RevisionSyntaxException;
 import org.eclipse.jgit.lib.Constants;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectInserter;
+import org.eclipse.jgit.lib.PersonIdent;
 import org.eclipse.jgit.lib.Repository;
+import org.eclipse.jgit.revwalk.RevCommit;
 import org.eclipse.jgit.revwalk.RevWalk;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -69,6 +71,21 @@ class SnapshotStoreTest {
         assertArrayEquals(bytes("one"), Files.readAllBytes(
                 manager.repositoryDirectory("demo").resolve(SnapshotStore.SNAPSHOT_FILE)));
         assertArrayEquals(bytes("two"), store.readSnapshot("demo", second.id()));
+    }
+
+    @Test
+    void headCommitResolvesCurrentHeadAndIsEmptyWithoutCommits() {
+        // Task 34: a commit-less repository has no HEAD — empty instead of
+        // an error, so listing/mark flows never fail on a fresh repository.
+        assertTrue(store.headCommit("demo").isEmpty());
+
+        CommitInfo first = store.commitSnapshot("demo", "first", bytes("one"));
+        CommitInfo second = store.commitSnapshot("demo", "second", bytes("two"));
+        assertEquals(second.id(), store.headCommit("demo").orElseThrow().id());
+
+        // The resolved HEAD follows checkout, exactly like the real git HEAD.
+        store.checkout("demo", first.id());
+        assertEquals(first.id(), store.headCommit("demo").orElseThrow().id());
     }
 
     @Test
@@ -282,6 +299,45 @@ class SnapshotStoreTest {
         StatusInfo status = store.status("demo");
         assertFalse(status.isClean());
         assertTrue(status.getUncommittedChanges().contains(SnapshotStore.SNAPSHOT_FILE));
+    }
+
+    @Test
+    void commitSnapshotRecordsTheActingPlayerIdentityWithoutRewritingHistory() throws Exception {
+        // Task 32: the three-argument form (console/non-player path) records
+        // the server identity — git config with the git4mc fallback.
+        CommitInfo serverCommit = store.commitSnapshot("demo", "console commit", bytes("one"));
+        assertEquals("git4mc", serverCommit.author());
+
+        PersonIdent player = new PersonIdent("Steve",
+                "31b1c9d0-0000-4000-8000-000000000031@git4mc.local");
+        CommitInfo playerCommit =
+                store.commitSnapshot("demo", "player commit", bytes("two"), player);
+        assertEquals("Steve", playerCommit.author());
+
+        // log()/history print commit.author(): the player commit shows the
+        // player, and the earlier console commit keeps its original author —
+        // existing commits are never rewritten.
+        List<CommitInfo> log = store.log("demo");
+        assertEquals(2, log.size());
+        assertEquals("Steve", log.get(0).author());
+        assertEquals(serverCommit.id(), log.get(1).id());
+        assertEquals("git4mc", log.get(1).author());
+
+        // The raw commit records the player as BOTH author and committer.
+        try (Git git = Git.open(manager.repositoryDirectory("demo").toFile())) {
+            RevCommit raw = git.getRepository()
+                    .parseCommit(ObjectId.fromString(playerCommit.id()));
+            assertEquals("Steve", raw.getAuthorIdent().getName());
+            assertEquals(player.getEmailAddress(), raw.getAuthorIdent().getEmailAddress());
+            assertEquals("Steve", raw.getCommitterIdent().getName());
+            assertEquals(player.getEmailAddress(), raw.getCommitterIdent().getEmailAddress());
+        }
+
+        // A null author (the console path through the four-argument form)
+        // selects the same server identity as the three-argument form.
+        CommitInfo nullAuthor =
+                store.commitSnapshot("demo", "null author", bytes("three"), null);
+        assertEquals("git4mc", nullAuthor.author());
     }
 
     private static byte[] bytes(String value) {

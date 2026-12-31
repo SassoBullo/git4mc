@@ -25,6 +25,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import org.eclipse.jgit.lib.PersonIdent;
 
 import java.net.URI;
 import java.nio.file.Path;
@@ -96,9 +97,9 @@ public final class Git4McCommands {
                 .executes(context -> run(context, Git4McCommands::listRepositories)));
         root.then(Commands.literal("repos")
                 .executes(context -> run(context, Git4McCommands::listRepositories)));
+        // Task 39: gui is the single GUI command; the duplicate menu
+        // subcommand was removed (bare /git4mc and /g4m still open it).
         root.then(Commands.literal("gui")
-                .executes(context -> openGui(context, buildContext)));
-        root.then(Commands.literal("menu")
                 .executes(context -> openGui(context, buildContext)));
 
         root.then(Commands.literal("init")
@@ -119,13 +120,51 @@ public final class Git4McCommands {
         root.then(Commands.literal("use")
                 .then(repositoryArgument().executes(context -> run(context, c -> selectRepository(c)))));
 
+        // Task 38 (GitHub issue #10): the confirmed repository delete.
+        // Player sources confirm by typing the repository's exact name in
+        // chat (Git4McTextInput); console and other non-player sources —
+        // which have no chat prompt — confirm with the explicit confirm
+        // form, the only form that deletes for them.  A literal named
+        // "confirm" wins the parse over the repository argument, so a
+        // repository literally named "confirm" is deleted with
+        // "delete confirm confirm".
+        LiteralArgumentBuilder<CommandSourceStack> delete = Commands.literal("delete")
+                .executes(context -> run(context, c -> promptDeleteRepository(c, null)))
+                .then(repositoryArgument()
+                        .executes(context -> run(context, c -> promptDeleteRepository(
+                                c, stringArgument(c, "repo")))))
+                .then(Commands.literal("confirm")
+                        .then(Commands.argument("repo", StringArgumentType.word())
+                                .suggests(Git4McCommands::suggestRepositories)
+                                .executes(context -> run(context, c -> {
+                                    String repository = stringArgument(c, "repo");
+                                    service(c).deleteRepository(repository);
+                                    success(c.getSource(), "Deleted repository '" + repository
+                                            + "' and everything git4mc persisted for it.");
+                                }))));
+        root.then(delete);
+
+        // Task 38 (GitHub issue #10): the user-facing overworld exit — the
+        // task 28 no-selection destination for the requesting player only
+        // (per-player, like select/teleport).
+        root.then(Commands.literal("overworld")
+                .executes(context -> run(context, c -> {
+                    ServerPlayer player = c.getSource().getPlayerOrException();
+                    service(c).teleportToDefaultDestination(player);
+                    success(c.getSource(), "Returned to the overworld; repository selection cleared.");
+                })));
+
         root.then(statusCommand("active"));
         root.then(statusCommand("status"));
-        root.then(historyCommand("log"));
-        root.then(historyCommand("history"));
+        // Task 37: log is the single commit-listing command; the duplicate
+        // history subcommand was removed (pre-release breaking window).
+        root.then(logCommand());
 
         LiteralArgumentBuilder<CommandSourceStack> commit = Commands.literal("commit")
                 .executes(context -> run(context, Git4McCommands::promptForCommit));
+        // Task 31: the inline form stays subject-only — the greedy-string
+        // message is the commit subject with no description. The optional
+        // description exists only in the bare prompt form (promptForCommit).
         commit.then(Commands.argument("message", StringArgumentType.greedyString())
                 .executes(context -> run(context, c -> {
                     Git4McService service = service(c);
@@ -133,8 +172,12 @@ public final class Git4McCommands {
                     // or selection); console and other non-player sources keep
                     // the server-global active repository.
                     String repository = resolveRepository(c, service);
+                    // Task 32: a player source records the player as the
+                    // commit author/committer; console and other non-player
+                    // sources pass null, which records the server identity.
                     CommitInfo result = commitRepository(
-                            service, repository, stringArgument(c, "message"));
+                            service, repository, stringArgument(c, "message"),
+                            actingIdentity(c.getSource()));
                     success(c.getSource(), "Committed " + shortId(result.id()) + " in '"
                             + repository + "'.");
                 })));
@@ -249,7 +292,181 @@ public final class Git4McCommands {
                             success(c.getSource(), "Placed block beneath you at " + format(position) + ".");
                         }))));
 
+        // Task 30 (GitHub issue #1): the per-repository block ignore filter.
+        // The greedy spec argument disambiguates at runtime instead of with a
+        // Brigadier sibling layout: a single token is a block id for the
+        // source's resolved repository, "<repo> <block>" names the repository
+        // explicitly.  Brigadier 1.3.x cannot express both forms as siblings —
+        // a single-token input ties between the repo argument and the block
+        // sibling and the tie breaks by insertion order, so "ignore add
+        // stone" would never reach the block-only form.
+        LiteralArgumentBuilder<CommandSourceStack> ignore = Commands.literal("ignore")
+                .executes(context -> run(context, c -> sendIgnoreHelp(c.getSource())))
+                .then(Commands.literal("list")
+                        .executes(context -> run(context, c -> listIgnoredBlocks(
+                                c, resolveRepository(c, service(c)))))
+                        .then(repositoryArgument()
+                                .executes(context -> run(context, c -> listIgnoredBlocks(
+                                        c, stringArgument(c, "repo"))))))
+                .then(Commands.literal("add")
+                        .then(Commands.argument("spec", StringArgumentType.greedyString())
+                                .suggests(Git4McCommands::suggestRepositories)
+                                .executes(context -> run(context, c -> {
+                                    Git4McService service = service(c);
+                                    addIgnoredBlock(c, buildContext, parseIgnoreSpec(
+                                            stringArgument(c, "spec"),
+                                            repository -> repositoryExists(service, repository)));
+                                }))))
+                .then(Commands.literal("remove")
+                        .then(Commands.argument("spec", StringArgumentType.greedyString())
+                                .suggests(Git4McCommands::suggestRepositories)
+                                .executes(context -> run(context, c -> {
+                                    Git4McService service = service(c);
+                                    removeIgnoredBlock(c, parseIgnoreSpec(
+                                            stringArgument(c, "spec"),
+                                            repository -> repositoryExists(service, repository)));
+                                }))))
+                .then(Commands.literal("clear")
+                        .executes(context -> run(context, c -> clearIgnoredBlocks(
+                                c, resolveRepository(c, service(c)))))
+                        .then(repositoryArgument()
+                                .executes(context -> run(context, c -> clearIgnoredBlocks(
+                                        c, stringArgument(c, "repo"))))));
+        root.then(ignore);
+
         return root;
+    }
+
+    /**
+     * Task 30 (GitHub issue #1): the parsed greedy {@code ignore add/remove}
+     * spec.  A {@code null} repository is the block-only form: the block id
+     * applies to the source's resolved repository (task 29 routing).
+     */
+    record IgnoreSpec(String repository, String blockId) {
+    }
+
+    /**
+     * Task 30 (GitHub issue #1): parses the {@code ignore add/remove} spec.
+     * One whitespace-separated token is a block id (block-only form); two or
+     * more tokens must start with an existing repository name and carry
+     * exactly one block id, because a block registry id never contains
+     * whitespace.  The repository-existence check keeps the runtime
+     * disambiguation predictable: "<repo> <block>" is only ever read as the
+     * explicit form when the repository exists.
+     */
+    static IgnoreSpec parseIgnoreSpec(String spec, java.util.function.Predicate<String> repositoryExists) {
+        String trimmed = spec == null ? "" : spec.trim();
+        if (trimmed.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Specify a block id to ignore, e.g. /git4mc ignore add minecraft:stone");
+        }
+        String[] tokens = trimmed.split("\\s+");
+        if (tokens.length == 1) {
+            return new IgnoreSpec(null, tokens[0]);
+        }
+        String repository = tokens[0];
+        if (!repositoryExists.test(repository)) {
+            throw new IllegalArgumentException("Repository '" + repository
+                    + "' does not exist; pass a single block id to ignore it in your"
+                    + " repository, or create and select it first");
+        }
+        if (tokens.length > 2) {
+            throw new IllegalArgumentException(
+                    "A block id is a single token: /git4mc ignore add <repo> <block>");
+        }
+        return new IgnoreSpec(repository, tokens[1]);
+    }
+
+    private static boolean repositoryExists(Git4McService service, String repository) {
+        for (RepoInfo info : service.listRepositories()) {
+            if (info.name().equals(repository)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Task 30: the repository an ignore add/remove spec acts on — the named
+     * repository of the {@code <repo> <block>} form, otherwise the source's
+     * resolved repository for the block-only form.
+     */
+    private static String resolveIgnoreRepository(
+            CommandContext<CommandSourceStack> context, Git4McService service, IgnoreSpec spec
+    ) {
+        return spec.repository() != null ? spec.repository() : resolveRepository(context, service);
+    }
+
+    private static void addIgnoredBlock(
+            CommandContext<CommandSourceStack> context, CommandBuildContext buildContext, IgnoreSpec spec
+    ) {
+        Git4McService service = service(context);
+        String repository = resolveIgnoreRepository(context, service, spec);
+        // The add boundary validates against the block registry and persists
+        // only the normalized registry ID, like the display-icon flows.
+        String blockId = Git4McGui.normalizeBlockId(buildContext, spec.blockId());
+        if (service.ignoredBlocks(repository).contains(blockId)) {
+            success(context.getSource(), "Repository '" + repository
+                    + "' already ignores " + blockId + ".");
+            return;
+        }
+        service.addIgnoredBlock(repository, blockId);
+        success(context.getSource(), "Ignoring " + blockId + " in '" + repository
+                + "': new captures omit it; existing snapshots keep it.");
+    }
+
+    private static void removeIgnoredBlock(CommandContext<CommandSourceStack> context, IgnoreSpec spec) {
+        Git4McService service = service(context);
+        String repository = resolveIgnoreRepository(context, service, spec);
+        // The remove boundary deliberately skips the registry check: an entry
+        // whose block no longer resolves must still be removable so a stale
+        // ignore can be cleaned up without clearing the whole list.  The
+        // store still validates the identifier's basic shape.
+        String blockId = spec.blockId();
+        if (!service.ignoredBlocks(repository).contains(blockId)) {
+            success(context.getSource(), "Repository '" + repository
+                    + "' does not ignore " + blockId + "; nothing to remove.");
+            return;
+        }
+        service.removeIgnoredBlock(repository, blockId);
+        success(context.getSource(), "Stopped ignoring " + blockId + " in '" + repository
+                + "'; new captures include it again.");
+    }
+
+    private static void listIgnoredBlocks(CommandContext<CommandSourceStack> context, String repository) {
+        List<String> ignored = service(context).ignoredBlocks(repository);
+        if (ignored.isEmpty()) {
+            success(context.getSource(), "Repository '" + repository + "' ignores no blocks.");
+            return;
+        }
+        success(context.getSource(), "Blocks ignored by captures in '" + repository + "':");
+        for (String blockId : ignored) {
+            context.getSource().sendSystemMessage(
+                    Component.literal(blockId).withStyle(ChatFormatting.GRAY));
+        }
+    }
+
+    private static void clearIgnoredBlocks(CommandContext<CommandSourceStack> context, String repository) {
+        service(context).clearIgnoredBlocks(repository);
+        success(context.getSource(), "Cleared the block ignore list of '" + repository
+                + "'; new captures include every block again.");
+    }
+
+    private static void sendIgnoreHelp(CommandSourceStack source) {
+        success(source, "Block ignore filter (per repository):");
+        String[] lines = {
+                "/git4mc ignore list [repo]",
+                "/git4mc ignore add <block> | add <repo> <block>",
+                "/git4mc ignore remove <block> | remove <repo> <block>",
+                "/git4mc ignore clear [repo]"
+        };
+        for (String line : lines) {
+            source.sendSystemMessage(Component.literal(line).withStyle(ChatFormatting.GRAY));
+        }
+        source.sendSystemMessage(Component.literal(
+                "Ignored blocks stay in the live world; new captures (commits, releases,"
+                + " exports) omit them. A single block id acts on your repository;"
+                + " '<repo> <block>' names it.").withStyle(ChatFormatting.DARK_GRAY));
     }
 
     /** Returns the service associated with a server, creating it on first use. */
@@ -302,7 +519,9 @@ public final class Git4McCommands {
                 "/git4mc help | gui",
                 "/git4mc init <repo> | create <repo>",
                 "/git4mc select <repo> | use <repo> | repositories | repos | active | status",
-                "/git4mc commit [message...] | log | history",
+                "/git4mc overworld",
+                "/git4mc delete [repo] | delete confirm <repo>",
+                "/git4mc commit [message...] | log",
                 "/git4mc checkout <ref>",
                 "/git4mc release <name> [notes...] | releases",
                 "/git4mc load-release <name> | load-release <repo> <name>",
@@ -322,6 +541,12 @@ public final class Git4McCommands {
         source.sendSystemMessage(Component.literal(
                 "Console: pass <repo> or rely on the server default set by select;"
                 + " console never uses a player's selection.")
+                .withStyle(ChatFormatting.DARK_GRAY));
+        // Task 31: document the commit prompt split so the subject/description
+        // flow and the subject-only inline form are discoverable.
+        source.sendSystemMessage(Component.literal(
+                "Commit: bare commit prompts for a subject and an optional description"
+                + " ('none' for no description); an inline commit message is subject only.")
                 .withStyle(ChatFormatting.DARK_GRAY));
     }
 
@@ -351,8 +576,9 @@ public final class Git4McCommands {
             CommandContext<CommandSourceStack> context, CommandBuildContext buildContext
     ) throws CommandSyntaxException {
         ServerPlayer player = context.getSource().getPlayerOrException();
-        // Task 29: the bare root, gui, and menu subcommands share one entry
-        // point, so both command names route identically for players.
+        // Task 29: the bare root and the gui subcommand share one entry
+        // point, so both route identically for players. Task 39 removed the
+        // duplicate menu subcommand; gui is the single GUI command.
         Git4McGui.openRootMenu(player, service(context), buildContext);
         return 1;
     }
@@ -368,8 +594,15 @@ public final class Git4McCommands {
         }));
     }
 
-    private static LiteralArgumentBuilder<CommandSourceStack> historyCommand(String name) {
-        return Commands.literal(name).executes(context -> run(context, c -> {
+    /**
+     * Task 37: the canonical {@code log} command (renamed from the former
+     * {@code historyCommand} helper, which served both {@code log} and the
+     * removed duplicate {@code history}). Lists commits newest first via
+     * {@link Git4McService#log(String)}. Task 34 marks the current HEAD
+     * commit with a {@code HEAD ->} prefix.
+     */
+    private static LiteralArgumentBuilder<CommandSourceStack> logCommand() {
+        return Commands.literal("log").executes(context -> run(context, c -> {
             Git4McService service = service(c);
             String repository = resolveRepository(c, service);
             List<CommitInfo> commits = service.log(repository);
@@ -377,11 +610,21 @@ public final class Git4McCommands {
                 success(c.getSource(), "Repository '" + repository + "' has no commits.");
                 return;
             }
+            // Task 34: mark the current HEAD commit. The log lists commits
+            // reachable from HEAD newest-first, so HEAD is normally the
+            // first entry, but the id is compared explicitly so the marker
+            // never depends on the listing order. A commit-less repository
+            // has no HEAD and simply gets no marker (it cannot reach here
+            // with an empty log anyway).
+            String headId = service.headCommit(repository).map(CommitInfo::id).orElse(null);
             success(c.getSource(), "Commits in '" + repository + "' (newest first):");
             for (CommitInfo commit : commits) {
+                boolean head = commit.id().equals(headId);
                 c.getSource().sendSystemMessage(Component.literal(
-                        shortId(commit.id()) + "  " + commit.message().lines().findFirst().orElse("")
-                                + "  (" + commit.author() + ")").withStyle(ChatFormatting.GRAY));
+                        (head ? "HEAD -> " : "") + shortId(commit.id()) + "  "
+                                + commit.message().lines().findFirst().orElse("")
+                                + "  (" + commit.author() + ")")
+                        .withStyle(head ? ChatFormatting.GREEN : ChatFormatting.GRAY));
             }
         }));
     }
@@ -406,6 +649,46 @@ public final class Git4McCommands {
             service.workspaceManager().selectWorkspace(repository);
             success(context.getSource(), "Selected repository '" + repository + "'.");
         }
+    }
+
+    /**
+     * Task 38 (GitHub issue #10): the player delete flow.  Resolves the
+     * repository — an explicit argument, otherwise the task 29 player
+     * resolution (current pool repository dimension, then the runtime
+     * selection) — verifies it exists, and asks the player to type its exact
+     * name in chat to confirm.  A wrong name deletes nothing and says so; a
+     * blank answer is re-prompted and {@code -} / {@code cancel} aborts, both
+     * through {@link Git4McTextInput}.  Non-player sources have no chat
+     * prompt: they are pointed at the explicit confirm form instead.
+     */
+    private static void promptDeleteRepository(
+            CommandContext<CommandSourceStack> context, String explicitRepository
+    ) {
+        ServerPlayer player = playerOf(context.getSource());
+        if (player == null) {
+            failure(context.getSource(), "Specify a repository to delete: /git4mc delete <repo>;"
+                    + " non-player sources confirm with /git4mc delete confirm <repo>");
+            return;
+        }
+        Git4McService service = service(context);
+        String repository = explicitRepository != null
+                ? explicitRepository
+                : resolvePlayerRepository(player, service);
+        // Fail before the prompt when the repository does not exist, so the
+        // confirmation is never requested for a name that cannot be deleted.
+        service.repositories().openRepository(repository);
+        requestInput(player, service, "Type '" + repository + "' to permanently delete repository '"
+                + repository + "' (Git history, workspace, and metadata); this cannot be undone",
+                answer -> {
+                    if (!answer.trim().equals(repository)) {
+                        failure(player, "The typed name did not match '" + repository
+                                + "'; nothing was deleted.");
+                        return;
+                    }
+                    service.deleteRepository(repository);
+                    success(player, "Deleted repository '" + repository
+                            + "' and everything git4mc persisted for it.");
+                });
     }
 
     private static void createRelease(CommandContext<CommandSourceStack> context, String notes) {
@@ -525,6 +808,15 @@ public final class Git4McCommands {
         success(source, message);
     }
 
+    /**
+     * Task 31: the bare {@code commit} prompt mirrors the release flow
+     * (name &rarr; notes): ask for the subject first, then an optional
+     * description. {@code none} (case-insensitive) means no description.
+     * {@code -} / {@code cancel} at the description prompt aborts the whole
+     * commit — the subject is discarded and nothing is committed, exactly
+     * like the release-notes prompt — because {@link Git4McTextInput} has no
+     * way to return to a previous prompt.
+     */
     private static void promptForCommit(CommandContext<CommandSourceStack> context)
             throws CommandSyntaxException {
         ServerPlayer player = context.getSource().getPlayerOrException();
@@ -532,15 +824,70 @@ public final class Git4McCommands {
         // Task 29: the prompt form is player-only, so it always resolves the
         // player's own repository (dimension or selection).
         String repository = resolvePlayerRepository(player, service);
-        requestInput(player, service, "Commit message for '" + repository + "'", message -> {
-            CommitInfo result = commitRepository(service, repository, message);
-            success(player, "Committed " + shortId(result.id()) + " in '" + repository + "'.");
+        requestInput(player, service, "Commit message for '" + repository + "'", subject -> {
+            requestInput(player, service, "Commit description ('none' for no description)",
+                    description -> {
+                        CommitInfo result = commitRepository(service, repository,
+                                composeCommitMessage(subject, description),
+                                playerIdentity(player));
+                        success(player, "Committed " + shortId(result.id()) + " in '"
+                                + repository + "'.");
+                    });
         });
     }
 
-    private static CommitInfo commitRepository(Git4McService service, String repository, String message) {
+    /**
+     * Task 31: composes the full commit message from the subject line and the
+     * optional description supplied by the prompt flows. The description
+     * follows the release-notes sentinel convention: {@code none}
+     * (case-insensitive) means no description. With a description the stored
+     * message is {@code subject + "\n\n" + description}, so the subject stays
+     * the first line shown by {@code log}. The cancellation tokens
+     * ({@code -} / {@code cancel}) never reach this method:
+     * {@link Git4McTextInput} consumes them and aborts the whole commit
+     * before it runs. The inline {@code commit <message>} form bypasses the
+     * helper and remains subject-only.
+     */
+    static String composeCommitMessage(String subject, String description) {
+        if (description == null || description.equalsIgnoreCase("none")) {
+            return subject;
+        }
+        return subject + "\n\n" + description;
+    }
+
+    /**
+     * Task 32: the commit author identity for an acting player — the player
+     * name as displayed, with a stable {@code <uuid>@git4mc.local} email.
+     * The UUID (not the name) is the email basis so a rename never splits a
+     * player's history into two identities; the name is what {@code log} and
+     * the GUI history print. Shared by the command and GUI commit flows.
+     */
+    static PersonIdent playerIdentity(ServerPlayer player) {
+        return new PersonIdent(player.getName().getString(),
+                player.getUUID() + "@git4mc.local");
+    }
+
+    /**
+     * Task 32: the acting identity for a command source — the player
+     * identity when the source is a player, otherwise {@code null}, which
+     * {@code SnapshotStore} records as the server identity (git config with
+     * the {@code git4mc} fallback). Console commits therefore keep the
+     * documented server identity.
+     */
+    private static PersonIdent actingIdentity(CommandSourceStack source) {
+        ServerPlayer player = playerOf(source);
+        return player == null ? null : playerIdentity(player);
+    }
+
+    private static CommitInfo commitRepository(
+            Git4McService service, String repository, String message, PersonIdent author
+    ) {
+        // Task 31: message is either the inline subject-only argument or the
+        // composed subject + description from the prompt flow.
+        // Task 32: author is the acting player's identity or null for the
+        // server identity (console/non-player commits).
         byte[] snapshot = service.workspaceManager().captureWorkspace(repository);
-        return service.repositories().commitSnapshot(repository, message, snapshot);
+        return service.repositories().commitSnapshot(repository, message, snapshot, author);
     }
 
     private static void requestInput(
@@ -729,9 +1076,13 @@ public final class Git4McCommands {
 
     private static String statusText(StatusInfo status) {
         if (status.isClean()) {
-            return "working tree clean";
+            // Task 36 (issue #8): use the wording the user asked for when the
+            // workspace matches the last commit.
+            return "nothing to commit";
         }
-        return "uncommitted changes: " + String.join(", ", status.getUncommittedChanges());
+        // Task 36: list the changed paths and point at the commit command.
+        return "uncommitted changes: " + String.join(", ", status.getUncommittedChanges())
+                + " — use /git4mc commit to save them";
     }
 
     private static String shortId(String id) {

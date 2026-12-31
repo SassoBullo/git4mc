@@ -1,6 +1,6 @@
 # 35 — Configurable foundation: material, height, and dimensions
 
-**Status:** Open (captured 2026-12-31) — source: GitHub issue #7 "Regolazione base". Design-heavy; overlaps `ROADMAP.md` items 7–9.
+**Status:** Open — DEFERRED by user decision (2026-12-31): implement the WHOLE task later; do not split or partially implement. Source: GitHub issue #7 "Regolazione base". Design-heavy; overlaps `ROADMAP.md` items 7–9 — when picked up, reconcile with the ROADMAP decisions log (fixed 16-block expansion step, shrink-to-content-bounds with margin, foundation-as-support) and the pool-content machinery item first.
 
 ## Source (GitHub issue #7)
 

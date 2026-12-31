@@ -197,6 +197,69 @@ class Git4McCommandsAliasTest {
                 suggestionTexts(dispatcher, "g4m http ", console));
     }
 
+    @Test
+    void menuSubcommandIsRemovedFromBothRoots() throws Exception {
+        CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
+        CommandSourceStack console = consoleSource();
+
+        // Task 39: gui is the single GUI command. The duplicate menu
+        // subcommand is gone from both roots: it is no longer registered,
+        // no longer suggested, and executing it fails to parse.
+        assertNull(dispatcher.getRoot().getChild(Git4McCommands.COMMAND_NAME).getChild("menu"),
+                "/git4mc menu must not be registered");
+        assertNull(dispatcher.getRoot().getChild(Git4McCommands.ALIAS_NAME).getChild("menu"),
+                "/g4m menu must not be registered");
+        assertNotNull(dispatcher.getRoot().getChild(Git4McCommands.COMMAND_NAME).getChild("gui"),
+                "/git4mc gui must remain registered");
+        assertNotNull(dispatcher.getRoot().getChild(Git4McCommands.ALIAS_NAME).getChild("gui"),
+                "/g4m gui must remain registered");
+        assertThrows(CommandSyntaxException.class, () -> dispatcher.execute("git4mc menu", console));
+        assertThrows(CommandSyntaxException.class, () -> dispatcher.execute("g4m menu", console));
+        assertFalse(suggestionTexts(dispatcher, "git4mc ", console).contains("menu"),
+                "menu must not be suggested under /git4mc");
+        assertFalse(suggestionTexts(dispatcher, "g4m ", console).contains("menu"),
+                "menu must not be suggested under /g4m");
+    }
+
+    @Test
+    void historySubcommandIsRemovedFromBothRoots() throws Exception {
+        CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
+        CommandSourceStack console = consoleSource();
+
+        // Task 37: log is the single commit-listing command. The duplicate
+        // history subcommand is gone from both roots: it is no longer
+        // registered, no longer suggested, and executing it fails to parse.
+        assertNull(dispatcher.getRoot().getChild(Git4McCommands.COMMAND_NAME).getChild("history"),
+                "/git4mc history must not be registered");
+        assertNull(dispatcher.getRoot().getChild(Git4McCommands.ALIAS_NAME).getChild("history"),
+                "/g4m history must not be registered");
+        assertNotNull(dispatcher.getRoot().getChild(Git4McCommands.COMMAND_NAME).getChild("log"),
+                "/git4mc log must remain registered");
+        assertNotNull(dispatcher.getRoot().getChild(Git4McCommands.ALIAS_NAME).getChild("log"),
+                "/g4m log must remain registered");
+        assertThrows(CommandSyntaxException.class, () -> dispatcher.execute("git4mc history", console));
+        assertThrows(CommandSyntaxException.class, () -> dispatcher.execute("g4m history", console));
+        assertFalse(suggestionTexts(dispatcher, "git4mc ", console).contains("history"),
+                "history must not be suggested under /git4mc");
+        assertFalse(suggestionTexts(dispatcher, "g4m ", console).contains("history"),
+                "history must not be suggested under /g4m");
+        assertTrue(suggestionTexts(dispatcher, "git4mc ", console).contains("log"),
+                "log must remain suggested under /git4mc");
+        assertTrue(suggestionTexts(dispatcher, "g4m ", console).contains("log"),
+                "log must remain suggested under /g4m");
+
+        // The help text lists log on the commit line and no longer
+        // advertises history anywhere.
+        CommandSourceStack helpSource = consoleSource();
+        assertEquals(1, dispatcher.execute("git4mc help", helpSource));
+        List<String> lines = sentText(helpSource);
+        assertTrue(lines.stream()
+                .anyMatch(line -> line.equals("/git4mc commit [message...] | log")),
+                "help should list the commit line with log and without history");
+        assertTrue(lines.stream().noneMatch(line -> line.contains("history")),
+                "help must not mention history");
+    }
+
     /** Registers the real tree (both roots) with a block-registry stand-in context. */
     private CommandDispatcher<CommandSourceStack> registerCommands() {
         CommandBuildContext buildContext = mock(CommandBuildContext.class);

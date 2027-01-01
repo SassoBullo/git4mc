@@ -65,18 +65,29 @@ gets broken into one or more `tasks/NN-*.md` files per `AGENTS.md`.
   migrated and are unsupported by that release; use fresh saves for
   verification. Migration-before-routing is not required. If backward
   compatibility is later required, design migration separately.
+- **2027-01-01 (user, task 35):** item 7 is rejected and withdrawn — the
+  platform (foundation) is saved content: captures, commits, releases, and
+  schematic exports keep recording the platform layer, and no exclusion logic
+  is added to the snapshot machinery. Task 35 delivers the configurable
+  foundation instead (material, the reserved `git4mc:none` "no platform"
+  option, and base dimensions), and repository creation now asks for the
+  foundation configuration up front. Items 8 and 9 stay deferred.
 
 ## Build order
 
 The first batch is tasks **17–24** and the second batch is tasks **25–29**;
-both are complete (2026-12-29). The tree verifies with 26 test suites and 219
-tests, 0 failures. The next release is intentionally a breaking compatibility
-boundary for existing shared-workspace saves; use fresh saves for verification
-and do not require migration for this release. The next work item is wiring
-the snapshot machinery to pool targets — task 29 deliberately guards content
+both are complete (2026-12-29). Tasks 30–34 and 36–39 are also complete
+(2026-12-31); task 35 was picked up on 2027-01-01 with a revised design
+(see [tasks/35-foundation-adjustment.md](tasks/35-foundation-adjustment.md)). The tree verifies with 35
+test suites and 295 tests, 0 failures. The next implementation item is
+[task 40](tasks/40-pool-content-wiring.md): task 29 deliberately guards content
 operations (capture/restore/reset/block placement) for pool-assigned
-repositories instead of rewiring them — and needs its own task file before it
-is dispatched.
+repositories instead of rewiring them, and task 40 will make those operations
+target the assigned pool dimensions. Tasks 41 and 42 track the 0.3.0 real-client
+verification and release-preparation gates. The 0.2.0 release was intentionally
+a breaking compatibility boundary for existing shared-workspace saves; use fresh
+saves for verification. The 0.3.0 compatibility statement must be verified in
+task 42 rather than assumed.
 
 | Order | Work | Task | Reason |
 | --- | --- | --- | --- |
@@ -85,13 +96,13 @@ is dispatched.
 | 3 | 5b — synchronize per-player selection with dimension lifecycle | 27 (complete) | Keeps selection and physical location aligned without command/GUI changes yet. |
 | 4 | 5c — player select/teleport and no-selection destination | 28 (complete) | Builds the per-player service behavior needed by commands and GUIs. |
 | 5 | 5d/10c — player routing and console compatibility | 29 (complete) | Integrates commands, GUIs, `/g4m`, and the documented breaking-save policy. |
-| 6 | 10c — wire snapshot machinery to pool targets and retire the content guard | Next task file | Makes pool workspaces actually usable: capture/commit, checkout, release load, export, and block placement must target the repository's pool dimension. |
-| 7 | 7 — exclude the foundation from saved content | Later | Snapshot/export compatibility work after the dimension model is stable. |
+| 6 | 10c — wire snapshot machinery to pool targets and retire the content guard | [40](tasks/40-pool-content-wiring.md) | Makes pool workspaces actually usable: capture/commit, checkout, release load, export, and block placement must target the repository's pool dimension. |
+| 7 | 7 — exclude the foundation from saved content | Rejected (2027-01-01) | The user withdrew the item: the platform is saved content. Task 35 delivers the configurable foundation instead. |
 | 8 | 10 — per-repository environment settings | Later | Biome, dimension type, constant/cycling time, and world borders after basic routing; task 25 proved pool types need an explicit `default_clock` and per-repo independence costs one `world_clock` entry each. |
 | 9 | 8 — expansion commands | Later | Depends on persistent bounds, dimension settings, and snapshot-size policy. |
 | 10 | 9 — auto-shrink and re-center | Later | Depends on expansion and safe content-bounds calculation. |
 | 11 | 11 — showroom/display world | Later | Depends on per-repository dimensions, releases, and world-type support. |
-| — | 10d — optional legacy-save migration | Optional later | Not part of the next incompatible release; revisit only if backward compatibility is required. |
+| — | 10d — optional legacy-save migration | Optional later | Not part of 0.3.0 unless separately approved; revisit only if backward compatibility is required. |
 
 ---
 
@@ -180,6 +191,13 @@ Design them together; snapshot format compatibility is the hard part.
 
 ### 7. Bedrock foundation is structural support, not saved content
 
+- **Status (2027-01-01, user): REJECTED / WITHDRAWN.** The platform is saved
+  content: captures, commits, releases, and schematic exports keep recording
+  the platform layer, and no foundation-exclusion logic is added to
+  `BuildSnapshot`/capture/export. Task 35 delivers the configurable
+  foundation instead (material, the reserved `git4mc:none` "no platform"
+  option, and base dimensions). The original item text is kept below for
+  reference only.
 - **Current:** `WorkspaceManager.layFoundation` places bedrock at Y=0 of the
   region; `BuildSnapshot.capture` captures the whole region including that
   layer, so the foundation ends up in commits/releases/exports.
@@ -232,10 +250,13 @@ Design them together; snapshot format compatibility is the hard part.
   dimensions, the repository worldborder can be updated to the new bounds;
   targeted particles and status coordinates remain optional previews.
 - **Design choice (2026-12-29):** compute the bounding box of non-air content
-  inside the current region (excluding the foundation from item 7), add a small
-  symmetric margin, and keep the build stationary. Center the new bounds on
-  that content; do not translate the build merely to match the old region
-  center.
+  inside the current region, add a small symmetric margin, and keep the build
+  stationary. (The original "excluding the foundation from item 7" note no
+  longer applies: item 7 was rejected 2027-01-01 — the platform is saved
+  content — so the foundation layer is ordinary content for the bounds;
+  reconfirm the intended treatment when item 9 is implemented.) Center the
+  new bounds on that content; do not translate the build merely to match the
+  old region center.
 - **Implications to resolve:**
   - Choose the exact margin and how entities are included in the bounds.
   - Shrinking changes the snapshot extent — same compatibility rules as

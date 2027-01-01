@@ -21,8 +21,11 @@ public final class Git4Mc implements ModInitializer {
         // player's dimension lifecycle (join, respawn, teleport, disconnect).
         PlayerSelectionSync.register();
 
-        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) ->
-                Git4McTextInput.cancel(handler.player));
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
+            Git4McTextInput.cancel(handler.player);
+            // Task 49: an open anvil prompt dies with its player too.
+            Git4McAnvilPrompt.cancel(handler.player);
+        });
 
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
             try {
@@ -38,6 +41,7 @@ public final class Git4Mc implements ModInitializer {
         });
         ServerLifecycleEvents.SERVER_STOPPED.register(server -> {
             Git4McTextInput.clear();
+            Git4McAnvilPrompt.clear();
             Git4McCommands.close(server);
             LOGGER.info("git4mc service stopped");
         });

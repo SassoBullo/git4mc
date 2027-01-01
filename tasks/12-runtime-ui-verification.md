@@ -53,3 +53,4 @@ Exercise the player-facing behavior that unit tests cannot prove without a real 
   - `/git4mc block <block>` placing beneath the player inside the active bounded workspace.
   - Teleportation and player return/restoration during destructive operations, including a player whose original position is no longer safe.
   - The empty-beta `git4mc log` branch: the command was sent after `select smoke` had already returned, so the empty-history response was not cleanly observed; do not claim it.
+- The 0.3.0 release-specific real-client gate is tracked in task 41.

@@ -3,7 +3,7 @@
   "generator": {
     "type": "minecraft:flat",
     "settings": {
-      "biome": "minecraft:the_void",
+      "biome": "git4mc:workspace",
       "features": true,
       "lakes": false,
       "layers": [

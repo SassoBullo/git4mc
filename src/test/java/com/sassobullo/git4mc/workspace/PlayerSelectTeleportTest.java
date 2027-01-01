@@ -228,6 +228,17 @@ class PlayerSelectTeleportTest {
                 "# git4mc dimension metadata v2\n" + row + "\n", StandardCharsets.UTF_8);
     }
 
+    /**
+     * Writes a v3 metadata state row (pool index, repository, origin, size,
+     * icon, material) — task 35's shape, carrying the foundation material
+     * (e.g. the no-platform sentinel).
+     */
+    private void writeMetadataRowV3(String row) throws IOException {
+        Files.createDirectories(metadataFile.getParent());
+        Files.writeString(metadataFile,
+                "# git4mc dimension metadata v3\n" + row + "\n", StandardCharsets.UTF_8);
+    }
+
     private static void verifyNeverTeleported(ServerPlayer player) {
         verify(player, never()).teleportTo(any(ServerLevel.class), anyDouble(), anyDouble(),
                 anyDouble(), any(), anyFloat(), anyFloat(), anyBoolean());
@@ -402,6 +413,61 @@ class PlayerSelectTeleportTest {
     }
 
     @Test
+    void noPlatformTeleportsToTheCentreSpawnWithoutAFoundation() throws IOException {
+        // Task 35 design change (2027-01-01): a pre-assigned no-platform
+        // entry — the flat region stays air (nothing is laid), so no safe
+        // spawn exists and the centre spawn is the fallback destination
+        // instead of an explicit failure.
+        writeMetadataRowV3(PRE_ASSIGNED_POOL_INDEX + "\talpha\t0\t0\t0\t16\t32\t16\t\t"
+                + DimensionMetadata.NO_PLATFORM_MATERIAL);
+        Map<BlockPos, BlockState> alphaBlocks = new HashMap<>();
+        AtomicInteger alphaWrites = new AtomicInteger();
+        ServerLevel alphaLevel = stubPoolLevel(
+                DimensionMetadata.dimensionId(PRE_ASSIGNED_POOL_INDEX), alphaBlocks, alphaWrites);
+        ServerPlayer alice = newPlayer(ALICE);
+
+        manager.selectAndTeleport(alice, "alpha");
+
+        // No foundation is laid: the region stays untouched.
+        assertEquals(0, alphaWrites.get(), "no platform must lay nothing");
+        assertTrue(alphaBlocks.isEmpty(), "no platform must not write any block");
+        // Bounds origin (0, 0, 0) + size (16, 32, 16): the centre spawn
+        // (8, 1, 8) is the destination despite the air bottom.
+        verify(alice).teleportTo(eq(alphaLevel), eq(8.5), eq(1.0), eq(8.5),
+                any(), eq(0f), eq(0f), eq(true));
+        assertEquals(Optional.of("alpha"), PlayerSelectionSync.selection().repositoryFor(ALICE));
+    }
+
+    @Test
+    void noPlatformFallsBackToTheCentreSpawnEvenWhenNoSafeSpawnExists() throws IOException {
+        // The decisive contrast with the material path (which fails
+        // explicitly): a no-platform repository whose whole region holds no
+        // safe spawn at all still teleports to the centre spawn — the
+        // player can place a block beneath themselves there.
+        writeMetadataRowV3(PRE_ASSIGNED_POOL_INDEX + "\talpha\t0\t0\t0\t16\t32\t16\t\t"
+                + DimensionMetadata.NO_PLATFORM_MATERIAL);
+        Map<BlockPos, BlockState> alphaBlocks = new HashMap<>();
+        BlockState stone = Blocks.STONE.defaultBlockState();
+        for (int x = 0; x < 16; x++) {
+            for (int z = 0; z < 16; z++) {
+                for (int y = 0; y < 32; y++) {
+                    alphaBlocks.put(new BlockPos(x, y, z), stone);
+                }
+            }
+        }
+        ServerLevel alphaLevel = stubPoolLevel(
+                DimensionMetadata.dimensionId(PRE_ASSIGNED_POOL_INDEX), alphaBlocks,
+                new AtomicInteger());
+        ServerPlayer alice = newPlayer(ALICE);
+
+        manager.selectAndTeleport(alice, "alpha");
+
+        verify(alice).teleportTo(eq(alphaLevel), eq(8.5), eq(1.0), eq(8.5),
+                any(), eq(0f), eq(0f), eq(true));
+        assertEquals(Optional.of("alpha"), PlayerSelectionSync.selection().repositoryFor(ALICE));
+    }
+
+    @Test
     void firstUseRefusesToInitializeOverAnExistingBuild() {
         Identifier alphaDimension = firstUseDimension("alpha");
         Map<BlockPos, BlockState> blocks = new HashMap<>();
@@ -434,7 +500,11 @@ class PlayerSelectTeleportTest {
 
         IllegalStateException failure = assertThrows(IllegalStateException.class,
                 () -> manager.selectAndTeleport(alice, "gamma"));
-        assertTrue(failure.getMessage().contains("other than air or bedrock"));
+        // Task 35: the foundation scan recognises the configured material
+        // and the legacy bedrock, so the refusal names both.
+        assertTrue(failure.getMessage()
+                .contains("other than air, bedrock, or the repository's foundation material"),
+                failure.getMessage());
         assertEquals(Blocks.DIAMOND_BLOCK.defaultBlockState(), blocks.get(new BlockPos(2, 0, 2)));
         assertEquals(Optional.empty(), PlayerSelectionSync.selection().repositoryFor(ALICE));
         verifyNeverTeleported(alice);

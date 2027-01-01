@@ -73,9 +73,24 @@ public final class BuildSnapshot {
     /** Dense exports need a separate bound because explicit air records are larger. */
     public static final int MAX_EXPORT_NBT_BYTES = 512 * 1024 * 1024;
     public static final int MAX_EXPORT_COMPRESSED_BYTES = 128 * 1024 * 1024;
-    /** Largest region which can be captured or restored in one operation. */
-    public static final int MAX_BLOCK_VOLUME = WorkspaceLayout.REGION_WIDTH
-            * WorkspaceLayout.REGION_HEIGHT * WorkspaceLayout.REGION_LENGTH;
+    /**
+     * Task 35 (GitHub issue #7): the largest footprint per horizontal axis
+     * (X or Z) of a capturable or restorable region.  Variable pool bounds
+     * may grow up to this footprint; the legacy shared region stays 64 × 64.
+     */
+    public static final int MAX_FOOTPRINT = 256;
+    /**
+     * Task 35: the largest block volume which can be captured or restored in
+     * one operation, sized for the largest supported dimensions: the maximum
+     * footprint on both horizontal axes over the full 256-block dimension
+     * height (the legacy 64 × 256 × 64 region fits with room to spare).  A
+     * region's height beyond the dimension is refused separately by the
+     * dimension Y-range check; the dense-export quotas stay as they are —
+     * explicit air records multiply the record count and are bounded by
+     * {@link #MAX_EXPORT_NBT_BYTES} instead.
+     */
+    public static final int MAX_BLOCK_VOLUME = MAX_FOOTPRINT
+            * WorkspaceLayout.REGION_HEIGHT * MAX_FOOTPRINT;
 
     private static final String AUTHOR = "git4mc";
     private static final int UPDATE_ALL = 3;
@@ -140,11 +155,21 @@ public final class BuildSnapshot {
      * block like {@link #capture(Level, WorkspaceLayout.Region)}.
      */
     public static byte[] capture(Level level, WorkspaceLayout.Region region, List<Block> ignoredBlocks) {
+        return capture(level, region, ignoredBlocks, EntityPreset.NONE);
+    }
+
+    /**
+     * Task 48: region capture with the repository's entity capture preset,
+     * validated like the plain region overload above.  A {@code null} preset
+     * is treated as {@link EntityPreset#NONE}.
+     */
+    public static byte[] capture(Level level, WorkspaceLayout.Region region,
+            List<Block> ignoredBlocks, EntityPreset entityPreset) {
         Objects.requireNonNull(level, "level");
         Objects.requireNonNull(region, "region");
         requireServerThread(level);
         WorkspaceLayout.validateRegion(level, region);
-        return capture(level, region.origin(), region.size(), ignoredBlocks);
+        return capture(level, region.origin(), region.size(), ignoredBlocks, entityPreset);
     }
 
     /**
@@ -175,6 +200,19 @@ public final class BuildSnapshot {
      * materialises a record for them.
      */
     public static byte[] capture(Level level, BlockPos origin, Vec3i size, List<Block> ignoredBlocks) {
+        return capture(level, origin, size, ignoredBlocks, EntityPreset.NONE);
+    }
+
+    /**
+     * Task 48: capture which additionally applies the repository's entity
+     * capture preset ({@code none}, {@code items}, {@code all}) on top of the
+     * {@code ignoredBlocks} exclusion: preset-matching entity records are
+     * omitted from the new capture while live entities and already committed
+     * snapshots stay untouched.  A {@code null} preset is treated as
+     * {@link EntityPreset#NONE}.
+     */
+    public static byte[] capture(Level level, BlockPos origin, Vec3i size,
+            List<Block> ignoredBlocks, EntityPreset entityPreset) {
         Objects.requireNonNull(level, "level");
         Objects.requireNonNull(origin, "origin");
         Objects.requireNonNull(size, "size");
@@ -184,7 +222,7 @@ public final class BuildSnapshot {
             loadRegionChunks(serverLevel, origin, size);
         }
 
-        return writeTag(captureTemplate(level, origin, size, ignoredBlocks));
+        return writeTag(captureTemplate(level, origin, size, ignoredBlocks, entityPreset));
     }
 
     /**
@@ -205,6 +243,21 @@ public final class BuildSnapshot {
      */
     private static CompoundTag captureTemplate(
             Level level, BlockPos origin, Vec3i size, List<Block> ignoredBlocks
+    ) {
+        return captureTemplate(level, origin, size, ignoredBlocks, EntityPreset.NONE);
+    }
+
+    /**
+     * Task 48: the capture scan with the repository's ignored blocks extended
+     * into vanilla's exclusion list AND the repository's entity capture preset
+     * applied to the captured entity records.  The restore rollback backup
+     * deliberately keeps using the policy-free variants above: a rollback
+     * must represent every block and every entity which is actually present,
+     * even the ones the repository currently ignores or its preset omits.
+     */
+    private static CompoundTag captureTemplate(
+            Level level, BlockPos origin, Vec3i size, List<Block> ignoredBlocks,
+            EntityPreset entityPreset
     ) {
         StructureTemplate template = new StructureTemplate();
         template.setAuthor(AUTHOR);
@@ -241,6 +294,11 @@ public final class BuildSnapshot {
         // complete, loadable root entries; blocks and block entities are not
         // touched by this filter.
         filterCapturedEntities(level, size, tag);
+        // Task 48: the repository's entity capture preset omits matching
+        // entity records from the new capture.  It runs after the safety
+        // filter so every boundary, UUID, rider/vehicle, and incomplete-tree
+        // check has already validated the full vanilla capture.
+        filterEntitiesByPreset(tag, entityPreset);
         // Task 36 (issue #8): normalize the per-tick entity runtime state
         // which the filter retained, so an unchanged world captures
         // byte-identically and status can compare against the last commit.
@@ -418,9 +476,17 @@ public final class BuildSnapshot {
     /**
      * Validates a snapshot without changing the level.  In addition to normal
      * structure decoding this checks that every serialized entity can be
-     * created and remains inside the destination bounds.
+     * created and remains inside the snapshot's recorded extent.
+     *
+     * <p>Task 35: {@code expectedSize} is optional.  A restore places a
+     * snapshot at its RECORDED size, so the caller passes {@code null} to
+     * accept any positive recorded size (within the footprint and volume
+     * ceilings); a non-null size additionally requires exact equality, for
+     * callers which still need the fixed-region contract.</p>
+     *
+     * @return the RECORDED structure size of the snapshot
      */
-    public static void validateSnapshot(
+    public static Vec3i validateSnapshot(
             byte[] data, ServerLevel level, Vec3i expectedSize
     ) {
         Objects.requireNonNull(level, "level");
@@ -428,9 +494,16 @@ public final class BuildSnapshot {
         Parsed parsed = parse(data, level.registryAccess().lookupOrThrow(net.minecraft.core.registries.Registries.BLOCK), expectedSize);
         validateEntities(parsed.tag(), level, parsed.size());
         validateBlockEntityRecords(parsed.tag(), level, BlockPos.ZERO, "snapshot");
+        return parsed.size();
     }
 
-    /** Restores a snapshot into an exactly matching region. */
+    /**
+     * Restores a snapshot into a legacy shared-workspace region.  Task 35:
+     * like the origin/size overload, the snapshot is placed at its RECORDED
+     * size rather than being required to match the region exactly; the region
+     * identity, Y range, and world border are still enforced by
+     * {@link WorkspaceLayout#validateRegion}.
+     */
     public static void restore(
             ServerLevel level, WorkspaceLayout.Region region, byte[] data
     ) {
@@ -442,17 +515,29 @@ public final class BuildSnapshot {
     }
 
     /**
-     * Restores a snapshot into an exactly matching region.  No block or entity
-     * is changed until compressed NBT, block records, dimensions, and entities
-     * have all passed validation.  If placement then fails, an in-memory backup
-     * is restored on a best-effort basis.  If that rollback itself fails, the
-     * original exception carries the rollback failure as suppressed and the
-     * region can be partially restored rather than silently left cleared.
-     * Entities which the clear or placement writes spawn as vanilla side
-     * effects are swept once the destination state is in place, so a completed
-     * restore leaves the region holding exactly the snapshot's blocks and
-     * entities — no dropped items or other debris from the replaced state
-     * (GitHub issue #5).
+     * Task 35 (GitHub issue #7): restores a snapshot at its RECORDED size,
+     * positioned at {@code origin}.  The snapshot no longer has to match
+     * {@code size} exactly: older commits, releases, and exports of any
+     * recorded size stay loadable after the repository's bounds changed.
+     * {@code size} describes the destination region and is validated like the
+     * recorded extent, but every world operation — chunk loading, backup,
+     * clear, placement, and the entity sweep — uses the snapshot's own
+     * recorded extent at {@code origin}, so a restored snapshot may extend
+     * beyond the current region within the dimension Y range, the footprint
+     * and volume ceilings, and the destination's world border (the border of
+     * the recorded extent is checked by the workspace manager's restore path,
+     * which owns the level's border resolution).
+     *
+     * <p>No block or entity is changed until compressed NBT, block records,
+     * dimensions, and entities have all passed validation.  If placement then
+     * fails, an in-memory backup is restored on a best-effort basis.  If that
+     * rollback itself fails, the original exception carries the rollback
+     * failure as suppressed and the region can be partially restored rather
+     * than silently left cleared.  Entities which the clear or placement
+     * writes spawn as vanilla side effects are swept once the destination
+     * state is in place, so a completed restore leaves the restored extent
+     * holding exactly the snapshot's blocks and entities — no dropped items
+     * or other debris from the replaced state (GitHub issue #5).</p>
      */
     public static void restore(
             ServerLevel level, BlockPos origin, Vec3i size, byte[] data
@@ -464,22 +549,29 @@ public final class BuildSnapshot {
         validateDimensions(level, origin, size);
 
         HolderGetter<Block> blocks = level.registryAccess().lookupOrThrow(net.minecraft.core.registries.Registries.BLOCK);
-        Parsed parsed = parse(data, blocks, size);
-        Set<UUID> snapshotEntityUuids = validateEntities(parsed.tag(), level, size);
-        validateEntityUuidCollisions(level, origin, size, snapshotEntityUuids);
+        // Task 35: parse without an expected size — the snapshot is placed at
+        // its recorded size, so equality with the destination region is no
+        // longer required.  The recorded extent is validated against the
+        // level like the destination region is above.
+        Parsed parsed = parse(data, blocks, null);
+        Vec3i recordedSize = parsed.size();
+        validateDimensions(level, origin, recordedSize);
+        Set<UUID> snapshotEntityUuids = validateEntities(parsed.tag(), level, recordedSize);
+        validateEntityUuidCollisions(level, origin, recordedSize, snapshotEntityUuids);
         validateBlockEntityRecords(parsed.tag(), level, origin, "snapshot");
 
         // Keep an in-memory backup so a placement failure does not leave the
         // destination cleared.  This deliberately avoids the compressed NBT
         // quota: a valid old build must be recoverable even when its backup is
-        // too large to serialize as another snapshot.
-        loadRegionChunks(level, origin, size);
+        // too large to serialize as another snapshot.  The backup covers the
+        // recorded extent — exactly what the restore changes.
+        loadRegionChunks(level, origin, recordedSize);
         // Use the same entity capture as a normal snapshot.  Besides avoiding
         // duplicate passenger records, this gives rollback exactly the same
         // recursive entity representation as the snapshot being restored.
-        CompoundTag backupTag = captureTemplate(level, origin, size);
-        Set<UUID> backupEntityUuids = validateBackupEntities(level, origin, size, backupTag);
-        validateBackupBlockEntities(level, origin, size, backupTag);
+        CompoundTag backupTag = captureTemplate(level, origin, recordedSize);
+        Set<UUID> backupEntityUuids = validateBackupEntities(level, origin, recordedSize, backupTag);
+        validateBackupBlockEntities(level, origin, recordedSize, backupTag);
         StructureTemplate backup = new StructureTemplate();
         backup.load(blocks, backupTag);
 
@@ -487,7 +579,7 @@ public final class BuildSnapshot {
             // clearRegion performs the player safety check before its first
             // write.  The backup above contains no players, just as capture
             // does, and clearRegion rejects a region which contains one.
-            clearRegion(level, origin, size);
+            clearRegion(level, origin, recordedSize);
             // The expected set for the post-restore sweep starts with the
             // snapshot's declared entity UUIDs and gains the UUIDs the
             // insertion actually registered: a snapshot whose NBT carries no
@@ -504,12 +596,12 @@ public final class BuildSnapshot {
             // after the entity sweep which precedes the writes, so they would
             // otherwise persist in the region (GitHub issue #5).  Once the
             // destination state is in place, every non-player entity inside
-            // the region which the restore did not deliberately place is
-            // restore debris and is discarded.
-            discardSideEffectEntities(level, origin, size, expectedEntityUuids);
+            // the restored extent which the restore did not deliberately
+            // place is restore debris and is discarded.
+            discardSideEffectEntities(level, origin, recordedSize, expectedEntityUuids);
         } catch (RuntimeException | Error placementFailure) {
             try {
-                clearRegion(level, origin, size);
+                clearRegion(level, origin, recordedSize);
                 Set<UUID> rollbackExpectedUuids = new HashSet<>(backupEntityUuids);
                 if (hasContent(backupTag)) {
                     place(level, origin, backup, backupTag, rollbackExpectedUuids);
@@ -518,7 +610,7 @@ public final class BuildSnapshot {
                 // sweep them with the backup's entity UUIDs and the UUIDs
                 // the rollback insertion registered as the expected set so
                 // a failed restore still ends debris-free.
-                discardSideEffectEntities(level, origin, size, rollbackExpectedUuids);
+                discardSideEffectEntities(level, origin, recordedSize, rollbackExpectedUuids);
             } catch (RuntimeException | Error rollbackFailure) {
                 // Rollback is best effort.  Preserve the original failure and
                 // make a partially-restored region visible to the caller via
@@ -1096,6 +1188,73 @@ public final class BuildSnapshot {
     }
 
     /**
+     * Task 48: applies the repository's entity capture preset to the captured
+     * entity records.  Runs after {@link #filterCapturedEntities}, so every
+     * boundary, UUID, rider/vehicle, and incomplete-tree safety check has
+     * already validated the full vanilla capture; preset filtering only ever
+     * removes records, which keeps every retained tree complete and valid.
+     *
+     * <p>{@link EntityPreset#NONE} changes nothing.  {@link EntityPreset#ALL}
+     * drops every root record — players are never captured in the first
+     * place, so they remain excluded unconditionally.  {@link
+     * EntityPreset#ITEMS} drops dropped-item-entity roots and item entities
+     * nested as passengers, while the rest of each rider tree survives.
+     * Live entities are never touched and old snapshots containing entities
+     * still restore normally: this is capture policy only.</p>
+     */
+    static void filterEntitiesByPreset(CompoundTag tag, EntityPreset preset) {
+        if (preset == null || preset == EntityPreset.NONE || !tag.contains("entities")) {
+            return;
+        }
+        ListTag entities = requiredList(tag, "entities");
+        ListTag retained = new ListTag();
+        for (int i = 0; i < entities.size(); i++) {
+            CompoundTag entityInfo = requiredCompoundElement(entities, i, "entity");
+            CompoundTag entityNbt = requiredCompound(entityInfo, "nbt");
+            if (!omittedByPreset(entityNbt, preset)) {
+                retained.add(entityInfo);
+            }
+        }
+        tag.put("entities", retained);
+    }
+
+    /**
+     * Task 48: whether one entity record (root or nested passenger) is
+     * omitted by the preset.  A nested passenger matching the preset is
+     * removed from its parent's {@code Passengers} list in place — the
+     * remaining rider tree stays complete — and the parent itself survives
+     * unless it matches too.  Runs only on records the safety filter already
+     * validated, so the required-element readers cannot meet malformed
+     * structure here.
+     */
+    private static boolean omittedByPreset(CompoundTag entityNbt, EntityPreset preset) {
+        if (preset == EntityPreset.ALL) {
+            return true;
+        }
+        String id = entityNbt.getString("id").orElse("");
+        if (EntityPreset.ITEM_ENTITY_ID.equals(id)) {
+            return true;
+        }
+        if (entityNbt.contains("Passengers")) {
+            ListTag passengers = requiredList(entityNbt, "Passengers");
+            ListTag retained = new ListTag();
+            boolean changed = false;
+            for (int i = 0; i < passengers.size(); i++) {
+                CompoundTag passenger = requiredCompoundElement(passengers, i, "passenger");
+                if (omittedByPreset(passenger, preset)) {
+                    changed = true;
+                } else {
+                    retained.add(passenger);
+                }
+            }
+            if (changed) {
+                entityNbt.put("Passengers", retained);
+            }
+        }
+        return false;
+    }
+
+    /**
      * Task 36 (issue #8): strips {@link #VOLATILE_ENTITY_NBT_KEYS} from every
      * retained entity record so two captures of an unchanged world produce
      * identical bytes.  Runs after {@link #filterCapturedEntities}, which has
@@ -1593,15 +1752,23 @@ public final class BuildSnapshot {
     }
 
     /**
-     * Validates that a template size is positive and fits the largest
+     * Validates that a template size is positive, its horizontal footprint
+     * stays within {@link #MAX_FOOTPRINT}, and its volume fits the largest
      * capturable region. Shared by the snapshot write/decode boundaries and
      * the schematic export boundary so all three reject zero-sized and
-     * oversized templates identically.
+     * oversized templates identically. Task 35: the ceiling is sized for the
+     * variable pool bounds — a region's height beyond the dimension is
+     * refused separately by the dimension Y-range check.
      */
     public static void validateBlockVolume(Vec3i size) {
         Objects.requireNonNull(size, "size");
         if (size.getX() <= 0 || size.getY() <= 0 || size.getZ() <= 0) {
             throw new IllegalArgumentException("Snapshot region dimensions must be positive");
+        }
+        if (size.getX() > MAX_FOOTPRINT || size.getZ() > MAX_FOOTPRINT) {
+            throw new IllegalArgumentException("Snapshot footprint " + size
+                    + " exceeds the maximum footprint of " + MAX_FOOTPRINT
+                    + " per horizontal axis");
         }
         final long volume;
         try {

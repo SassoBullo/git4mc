@@ -62,9 +62,18 @@ class SchematicExporterTest {
 
     @Test
     void appliesTheSameBoundedVolumeAsWorkspaceSnapshots() {
+        // The legacy 64 × 256 × 64 region and the task 35 maximum supported
+        // dimensions — the 256-block maximum footprint on both horizontal
+        // axes over the full 256-block dimension height — both fit the
+        // shared ceiling.
         assertDoesNotThrow(() -> SchematicExporter.validateBlockVolume(new Vec3i(64, 256, 64)));
+        assertDoesNotThrow(() -> SchematicExporter.validateBlockVolume(new Vec3i(256, 256, 256)));
+        // One block beyond the maximum footprint per horizontal axis, and a
+        // volume beyond the maximum even within the footprint ceiling.
         assertThrows(IllegalArgumentException.class,
-                () -> SchematicExporter.validateBlockVolume(new Vec3i(65, 256, 64)));
+                () -> SchematicExporter.validateBlockVolume(new Vec3i(257, 256, 64)));
+        assertThrows(IllegalArgumentException.class,
+                () -> SchematicExporter.validateBlockVolume(new Vec3i(256, 257, 256)));
         assertThrows(IllegalArgumentException.class,
                 () -> SchematicExporter.validateBlockVolume(
                         new Vec3i(Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE)));

@@ -433,7 +433,12 @@ public class GitChestMenu extends ChestMenu {
         };
     }
 
-    private static int validateRows(int rows) {
+    /**
+     * Validates the row count and returns it unchanged.  Protected so
+     * subclasses such as {@link GitIgnoreMenu} can validate eagerly in their
+     * own {@code open} factories, mirroring {@link #open}.
+     */
+    protected static int validateRows(int rows) {
         if (rows < MIN_ROWS || rows > MAX_ROWS) {
             throw new IllegalArgumentException(
                 "rows must be between " + MIN_ROWS + " and " + MAX_ROWS + ", got " + rows);
@@ -441,7 +446,8 @@ public class GitChestMenu extends ChestMenu {
         return rows;
     }
 
-    private void checkChestSlot(int slot) {
+    /** Throws {@link IndexOutOfBoundsException} unless the slot is a chest slot. */
+    protected void checkChestSlot(int slot) {
         if (!isChestSlot(slot)) {
             throw new IndexOutOfBoundsException(
                 "Slot " + slot + " is outside the chest area (0.." + (getChestSlotCount() - 1) + ")");

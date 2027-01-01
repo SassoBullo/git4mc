@@ -189,8 +189,22 @@ class BuildSnapshotTest {
         assertDoesNotThrow(() -> BuildSnapshot.validateBlockVolume(
                 new Vec3i(WorkspaceLayout.REGION_WIDTH, WorkspaceLayout.REGION_HEIGHT,
                         WorkspaceLayout.REGION_LENGTH)));
+        // Task 35: the ceiling is sized for the maximum supported dimensions
+        // — the maximum footprint on both horizontal axes over the full
+        // dimension height — so the legacy region fits with room to spare
+        // and the maximum dimensions themselves are still capturable.
+        assertDoesNotThrow(() -> BuildSnapshot.validateBlockVolume(
+                new Vec3i(BuildSnapshot.MAX_FOOTPRINT, WorkspaceLayout.REGION_HEIGHT,
+                        BuildSnapshot.MAX_FOOTPRINT)));
+        // One block beyond the maximum footprint per horizontal axis.
         assertThrows(IllegalArgumentException.class,
-                () -> BuildSnapshot.validateBlockVolume(new Vec3i(65, 256, 64)));
+                () -> BuildSnapshot.validateBlockVolume(
+                        new Vec3i(BuildSnapshot.MAX_FOOTPRINT + 1, 256, 64)));
+        // A volume beyond the maximum even within the footprint ceiling.
+        assertThrows(IllegalArgumentException.class,
+                () -> BuildSnapshot.validateBlockVolume(
+                        new Vec3i(BuildSnapshot.MAX_FOOTPRINT, 257,
+                                BuildSnapshot.MAX_FOOTPRINT)));
         assertThrows(IllegalArgumentException.class,
                 () -> BuildSnapshot.validateBlockVolume(
                         new Vec3i(Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE)));
@@ -1102,18 +1116,21 @@ class BuildSnapshotTest {
         verify(badIndex.level, never())
                 .setBlock(any(BlockPos.class), any(BlockState.class), anyInt(), anyInt());
 
-        // A snapshot whose dimensions do not match the region is also
-        // rejected before any write.
-        RestoreTestWorld wrongSize = new RestoreTestWorld();
-        wrongSize.blocks.put(origin, Blocks.DIRT.defaultBlockState());
-        CompoundTag mismatched = structureTag(new Vec3i(3, 2, 2),
+        // Task 35: a snapshot is restored at its RECORDED size, so a
+        // different recorded size is no longer a mismatch — but a recorded
+        // extent beyond the ceilings is still rejected before any write.
+        RestoreTestWorld beyondCeiling = new RestoreTestWorld();
+        beyondCeiling.blocks.put(origin, Blocks.DIRT.defaultBlockState());
+        CompoundTag oversized = structureTag(new Vec3i(BuildSnapshot.MAX_FOOTPRINT + 1, 2, 2),
                 List.of(stateTag(Blocks.STONE)),
                 List.of(blockRecord(0, 0, 0, 0, null)));
         IllegalArgumentException sizeError = assertThrows(IllegalArgumentException.class,
-                () -> BuildSnapshot.restore(wrongSize.level, origin, size, encode(mismatched)));
-        assertTrue(sizeError.getMessage().contains("do not match region dimensions"));
-        assertEquals(Map.of(origin, Blocks.DIRT.defaultBlockState()), wrongSize.blocks);
-        verify(wrongSize.level, never())
+                () -> BuildSnapshot.restore(beyondCeiling.level, origin, size,
+                        encode(oversized)));
+        assertTrue(sizeError.getMessage().contains("exceeds the maximum footprint"),
+                sizeError.getMessage());
+        assertEquals(Map.of(origin, Blocks.DIRT.defaultBlockState()), beyondCeiling.blocks);
+        verify(beyondCeiling.level, never())
                 .setBlock(any(BlockPos.class), any(BlockState.class), anyInt(), anyInt());
 
         // A block-entity payload on a state which cannot host one is
@@ -1129,6 +1146,42 @@ class BuildSnapshotTest {
         assertEquals(Map.of(origin, Blocks.DIRT.defaultBlockState()), badEntity.blocks);
         verify(badEntity.level, never())
                 .setBlock(any(BlockPos.class), any(BlockState.class), anyInt(), anyInt());
+    }
+
+    @Test
+    void restoresASnapshotAtItsRecordedSizeDifferentFromTheDestinationRegion()
+            throws IOException {
+        // Task 35: a restore places a snapshot at its RECORDED size, so an
+        // older commit, release, or export of a different recorded size stays
+        // loadable after the repository's bounds changed.  The snapshot below
+        // records 3 × 2 × 2 while the destination region is 2 × 2 × 2: the
+        // recorded extent — not the destination region — is what every world
+        // operation changes, and it is placed at the region origin.
+        BlockPos origin = new BlockPos(0, 64, 0);
+        Vec3i destinationSize = new Vec3i(2, 2, 2);
+        Vec3i recordedSize = new Vec3i(3, 2, 2);
+        byte[] snapshot = encode(structureTag(recordedSize,
+                List.of(stateTag(Blocks.STONE)),
+                List.of(blockRecord(0, 0, 0, 0, null),
+                        blockRecord(2, 1, 1, 0, null))));
+
+        RestoreTestWorld world = new RestoreTestWorld();
+        // Pre-existing content inside the recorded extent but outside the
+        // destination region: its clearing proves the clear used the
+        // recorded extent.
+        world.blocks.put(origin.offset(2, 0, 0), Blocks.DIRT.defaultBlockState());
+
+        BuildSnapshot.restore(world.level, origin, destinationSize, snapshot);
+
+        assertEquals(Blocks.STONE.defaultBlockState(), world.blocks.get(origin));
+        // The record at (2, 1, 1) lies outside the destination region but
+        // inside the recorded extent, so its placement proves the placement
+        // used the recorded extent.
+        assertEquals(Blocks.STONE.defaultBlockState(), world.blocks.get(origin.offset(2, 1, 1)));
+        // The pre-existing block inside the recorded extent was cleared to
+        // air, and nothing beyond the recorded extent was touched.
+        assertTrue(world.blocks.get(origin.offset(2, 0, 0)).isAir());
+        assertEquals(3, world.blocks.size());
     }
 
     @Test

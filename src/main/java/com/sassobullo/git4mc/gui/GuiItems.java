@@ -5,6 +5,7 @@ import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.ItemLore;
 import net.minecraft.world.level.ItemLike;
 
@@ -68,6 +69,21 @@ public final class GuiItems {
         if (lore != null && !lore.isEmpty()) {
             stack.set(DataComponents.LORE, new ItemLore(List.copyOf(lore)));
         }
+        return stack;
+    }
+
+    /**
+     * Task 43: creates a firework-rocket stack with the default
+     * {@code minecraft:fireworks} component removed.  In 26.x the firework
+     * rocket item carries a default fireworks component whose
+     * {@code TooltipProvider} appends the vanilla "Flight Duration: N" line
+     * before any custom lore; releasing GUI entries must show only their
+     * custom name and lore.  Removing the component keeps the firework icon
+     * while making the stack tooltip-safe.
+     */
+    public static ItemStack fireworkRocket(Component name, List<Component> lore) {
+        ItemStack stack = lore(Items.FIREWORK_ROCKET, name, lore);
+        stack.remove(DataComponents.FIREWORKS);
         return stack;
     }
 }

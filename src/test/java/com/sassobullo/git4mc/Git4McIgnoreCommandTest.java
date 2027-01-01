@@ -30,6 +30,8 @@ import java.util.UUID;
 import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -39,7 +41,10 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * Task 30 (GitHub issue #1): the {@code /git4mc ignore} command subtree.
+ * Task 30 (GitHub issue #1): the {@code /git4mc gitignore} command subtree
+ * (task 46 renamed the typed command from {@code ignore}; the feature's
+ * display name is {@code .gitignore} and the old {@code ignore} command is
+ * removed entirely, with no hidden alias).
  *
  * <p>The greedy {@code add/remove} spec disambiguates at runtime — one token
  * is a block id for the source's resolved repository, two tokens must start
@@ -131,7 +136,7 @@ class Git4McIgnoreCommandTest {
         // Empty and null specs are refused with an example.
         IllegalArgumentException empty = assertThrows(IllegalArgumentException.class,
                 () -> Git4McCommands.parseIgnoreSpec("", demoExists));
-        assertTrue(empty.getMessage().contains("ignore add minecraft:stone"));
+        assertTrue(empty.getMessage().contains("gitignore add minecraft:stone"));
         assertThrows(IllegalArgumentException.class,
                 () -> Git4McCommands.parseIgnoreSpec("   ", demoExists));
         assertThrows(IllegalArgumentException.class,
@@ -139,52 +144,84 @@ class Git4McIgnoreCommandTest {
     }
 
     @Test
-    void bareIgnoreSendsHelpAndTheSubtreeStaysOperatorGated() throws CommandSyntaxException {
+    void bareGitignoreSendsHelpAndTheSubtreeStaysOperatorGated() throws CommandSyntaxException {
         CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
         CommandSourceStack console = consoleSource();
 
-        // The bare ignore subtree sends its own help, not the root help.
-        assertEquals(1, dispatcher.execute("git4mc ignore", console));
+        // The bare gitignore subtree sends its own help, not the root help.
+        assertEquals(1, dispatcher.execute("git4mc gitignore", console));
         assertTrue(sentText(console).stream()
-                .anyMatch(line -> line.contains("Block ignore filter (per repository):")));
+                .anyMatch(line -> line.contains(".gitignore (per repository):")));
         assertTrue(sentText(console).stream()
-                .anyMatch(line -> line.contains("/git4mc ignore list [repo]")));
+                .anyMatch(line -> line.contains("/git4mc gitignore list [repo]")));
 
-        // Every ignore subcommand stays behind the unchanged operator-level
+        // Task 46: the old ignore command is removed entirely — no hidden
+        // alias — under both roots, and it is no longer suggested.
+        assertNull(dispatcher.getRoot().getChild(Git4McCommands.COMMAND_NAME).getChild("ignore"),
+                "/git4mc ignore must not be registered");
+        assertNull(dispatcher.getRoot().getChild(Git4McCommands.ALIAS_NAME).getChild("ignore"),
+                "/g4m ignore must not be registered");
+        assertNotNull(dispatcher.getRoot().getChild(Git4McCommands.COMMAND_NAME).getChild("gitignore"),
+                "/git4mc gitignore must remain registered");
+        assertNotNull(dispatcher.getRoot().getChild(Git4McCommands.ALIAS_NAME).getChild("gitignore"),
+                "/g4m gitignore must remain registered");
+        assertThrows(CommandSyntaxException.class,
+                () -> dispatcher.execute("git4mc ignore", console));
+        assertThrows(CommandSyntaxException.class,
+                () -> dispatcher.execute("g4m ignore", console));
+        assertFalse(suggestionTexts(dispatcher, "git4mc ", console).contains("ignore"),
+                "ignore must not be suggested under /git4mc");
+        assertTrue(suggestionTexts(dispatcher, "git4mc ", console).contains("gitignore"),
+                "gitignore must be suggested under /git4mc");
+        assertFalse(suggestionTexts(dispatcher, "g4m ", console).contains("ignore"),
+                "ignore must not be suggested under /g4m");
+
+        // Every gitignore subcommand stays behind the unchanged operator-level
         // gate: a source below gamemaster level cannot reach any of them.
         CommandSourceStack denied = mock(CommandSourceStack.class);
         when(denied.permissions()).thenReturn(PermissionSet.NO_PERMISSIONS);
         assertThrows(CommandSyntaxException.class,
-                () -> dispatcher.execute("git4mc ignore list", denied));
+                () -> dispatcher.execute("git4mc gitignore list", denied));
         assertThrows(CommandSyntaxException.class,
-                () -> dispatcher.execute("git4mc ignore add demo minecraft:stone", denied));
+                () -> dispatcher.execute("git4mc gitignore add demo minecraft:stone", denied));
         assertThrows(CommandSyntaxException.class,
-                () -> dispatcher.execute("git4mc ignore remove demo minecraft:stone", denied));
+                () -> dispatcher.execute("git4mc gitignore remove demo minecraft:stone", denied));
         assertThrows(CommandSyntaxException.class,
-                () -> dispatcher.execute("git4mc ignore clear demo", denied));
+                () -> dispatcher.execute("git4mc gitignore clear demo", denied));
+    }
+
+    private static java.util.Set<String> suggestionTexts(
+            CommandDispatcher<CommandSourceStack> dispatcher, String input, CommandSourceStack source
+    ) {
+        com.mojang.brigadier.ParseResults<CommandSourceStack> parse =
+                dispatcher.parse(input, source);
+        assertTrue(parse.getExceptions().isEmpty(), () -> input + " should parse");
+        return dispatcher.getCompletionSuggestions(parse).join().getList().stream()
+                .map(com.mojang.brigadier.suggestion.Suggestion::getText)
+                .collect(java.util.stream.Collectors.toSet());
     }
 
     @Test
-    void ignoreCommandsRoundTripThroughTheRealService() throws CommandSyntaxException, IOException {
+    void gitignoreCommandsRoundTripThroughTheRealService() throws CommandSyntaxException, IOException {
         CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
         CommandSourceStack console = consoleSource();
 
         // The explicit <repo> <block> form acts on the named repository and
         // reports the .gitignore semantics.
-        assertEquals(1, dispatcher.execute("git4mc ignore add demo minecraft:stone", console));
+        assertEquals(1, dispatcher.execute("git4mc gitignore add demo minecraft:stone", console));
         assertTrue(sentText(console).stream().anyMatch(line ->
-                line.contains("Ignoring minecraft:stone in 'demo'")));
+                line.contains("Added minecraft:stone to the .gitignore of 'demo'")));
         assertEquals(List.of("minecraft:stone"), service.ignoredBlocks("demo"));
 
         // Re-adding is an idempotent no-op with its own message.
-        assertEquals(1, dispatcher.execute("git4mc ignore add demo minecraft:stone", console));
+        assertEquals(1, dispatcher.execute("git4mc gitignore add demo minecraft:stone", console));
         assertTrue(sentText(console).stream().anyMatch(line ->
-                line.contains("already ignores minecraft:stone")));
+                line.contains("already contains minecraft:stone")));
 
         // The add boundary validates against the block registry and persists
         // only the normalized registry ID: block-state properties are dropped.
         assertEquals(1, dispatcher.execute(
-                "git4mc ignore add demo minecraft:oak_stairs[facing=north]", console));
+                "git4mc gitignore add demo minecraft:oak_stairs[facing=north]", console));
         assertTrue(service.ignoredBlocks("demo").contains("minecraft:oak_stairs"));
 
         // The persisted v1 state file holds the sorted, semicolon-joined row.
@@ -194,61 +231,62 @@ class Git4McIgnoreCommandTest {
         assertTrue(lines.contains("demo\tminecraft:oak_stairs;minecraft:stone"));
 
         // An unresolvable block id is rejected at the boundary.
-        assertEquals(0, dispatcher.execute("git4mc ignore add demo minecraft:not_a_block", console));
+        assertEquals(0, dispatcher.execute("git4mc gitignore add demo minecraft:not_a_block", console));
         assertTrue(failureText(console).stream().anyMatch(line ->
                 line.contains("Invalid block state")));
         assertEquals(List.of("minecraft:oak_stairs", "minecraft:stone"),
                 service.ignoredBlocks("demo"));
 
         // The explicit form refuses an unknown repository ...
-        assertEquals(0, dispatcher.execute("git4mc ignore add nosuchrepo minecraft:stone", console));
+        assertEquals(0, dispatcher.execute("git4mc gitignore add nosuchrepo minecraft:stone", console));
         assertTrue(failureText(console).stream().anyMatch(line ->
                 line.contains("does not exist")));
         // ... and a multi-token block id.
-        assertEquals(0, dispatcher.execute("git4mc ignore add demo stone dirt", console));
+        assertEquals(0, dispatcher.execute("git4mc gitignore add demo stone dirt", console));
         assertTrue(failureText(console).stream().anyMatch(line ->
                 line.contains("single token")));
 
         // list reports the sorted identifiers.
-        assertEquals(1, dispatcher.execute("git4mc ignore list demo", console));
+        assertEquals(1, dispatcher.execute("git4mc gitignore list demo", console));
         assertTrue(sentText(console).stream().anyMatch(line ->
-                line.contains("Blocks ignored by captures in 'demo'")));
+                line.contains("'.gitignore' of 'demo'")
+                        && line.contains("blocks omitted from new captures")));
         assertTrue(sentText(console).stream().anyMatch(line ->
                 line.equals("minecraft:oak_stairs")));
         assertTrue(sentText(console).stream().anyMatch(line ->
                 line.equals("minecraft:stone")));
 
         // remove stops ignoring and reports the new-capture semantics.
-        assertEquals(1, dispatcher.execute("git4mc ignore remove demo minecraft:stone", console));
+        assertEquals(1, dispatcher.execute("git4mc gitignore remove demo minecraft:stone", console));
         assertTrue(sentText(console).stream().anyMatch(line ->
-                line.contains("Stopped ignoring minecraft:stone in 'demo'")));
+                line.contains("Removed minecraft:stone from the .gitignore of 'demo'")));
         assertEquals(List.of("minecraft:oak_stairs"), service.ignoredBlocks("demo"));
         // Removing again is a no-op with its own message.
-        assertEquals(1, dispatcher.execute("git4mc ignore remove demo minecraft:stone", console));
+        assertEquals(1, dispatcher.execute("git4mc gitignore remove demo minecraft:stone", console));
         assertTrue(sentText(console).stream().anyMatch(line ->
-                line.contains("does not ignore minecraft:stone; nothing to remove")));
+                line.contains("does not contain minecraft:stone; nothing to remove")));
 
         // The remove boundary deliberately skips the registry check: an
         // entry whose block no longer resolves is still removable without
         // clearing the whole list.
         service.addIgnoredBlock("demo", "minecraft:not_a_real_block");
         assertEquals(1, dispatcher.execute(
-                "git4mc ignore remove demo minecraft:not_a_real_block", console));
+                "git4mc gitignore remove demo minecraft:not_a_real_block", console));
         assertTrue(sentText(console).stream().anyMatch(line ->
-                line.contains("Stopped ignoring minecraft:not_a_real_block")));
+                line.contains("Removed minecraft:not_a_real_block from the .gitignore of 'demo'")));
         assertEquals(List.of("minecraft:oak_stairs"), service.ignoredBlocks("demo"));
 
         // clear resets the whole list; the row never round-trips as empty.
-        assertEquals(1, dispatcher.execute("git4mc ignore clear demo", console));
+        assertEquals(1, dispatcher.execute("git4mc gitignore clear demo", console));
         assertTrue(sentText(console).stream().anyMatch(line ->
-                line.contains("Cleared the block ignore list of 'demo'")));
+                line.contains("Cleared the .gitignore of 'demo'")));
         assertTrue(service.ignoredBlocks("demo").isEmpty());
         List<String> afterClear = Files.readAllLines(tempDir.resolve(STATE_FILE),
                 StandardCharsets.UTF_8);
         assertEquals(List.of("# git4mc block ignore rules v1"), afterClear);
-        assertEquals(1, dispatcher.execute("git4mc ignore list demo", console));
+        assertEquals(1, dispatcher.execute("git4mc gitignore list demo", console));
         assertTrue(sentText(console).stream().anyMatch(line ->
-                line.contains("ignores no blocks")));
+                line.contains("The .gitignore of 'demo' is empty")));
     }
 
     @Test
@@ -259,27 +297,27 @@ class Git4McIgnoreCommandTest {
         CommandSourceStack playerSource = playerSource(player, server);
 
         // A single block id acts on the player's resolved repository.
-        assertEquals(1, dispatcher.execute("git4mc ignore add minecraft:dirt", playerSource));
+        assertEquals(1, dispatcher.execute("git4mc gitignore add minecraft:dirt", playerSource));
         assertTrue(sentText(playerSource).stream().anyMatch(line ->
-                line.contains("Ignoring minecraft:dirt in 'demo'")));
+                line.contains("Added minecraft:dirt to the .gitignore of 'demo'")));
         assertTrue(service.ignoredBlocks("demo").contains("minecraft:dirt"));
         // The explicit form still names the repository for players.
-        assertEquals(1, dispatcher.execute("git4mc ignore add other minecraft:stone", playerSource));
+        assertEquals(1, dispatcher.execute("git4mc gitignore add other minecraft:stone", playerSource));
         assertTrue(service.ignoredBlocks("other").contains("minecraft:stone"));
         assertTrue(service.ignoredBlocks("demo").contains("minecraft:dirt"));
 
         // list and clear resolve the player's repository like every other
         // repository-scoped command.
-        assertEquals(1, dispatcher.execute("git4mc ignore list", playerSource));
+        assertEquals(1, dispatcher.execute("git4mc gitignore list", playerSource));
         assertTrue(sentText(playerSource).stream().anyMatch(line ->
-                line.contains("Blocks ignored by captures in 'demo'")));
-        assertEquals(1, dispatcher.execute("git4mc ignore clear", playerSource));
+                line.contains("'.gitignore' of 'demo'")));
+        assertEquals(1, dispatcher.execute("git4mc gitignore clear", playerSource));
         assertTrue(service.ignoredBlocks("demo").isEmpty());
 
         // A player without a selection or dimension gets the explicit
         // "no repository selected" error instead of a silent default.
         PlayerSelectionSync.selection().clear(PLAYER_UUID);
-        assertEquals(0, dispatcher.execute("git4mc ignore list", playerSource));
+        assertEquals(0, dispatcher.execute("git4mc gitignore list", playerSource));
         assertTrue(failureText(playerSource).stream().anyMatch(line ->
                 line.contains("No repository selected")));
     }
@@ -292,7 +330,7 @@ class Git4McIgnoreCommandTest {
         // The console never consumes a player's selection: the block-only
         // form resolves the server-global active repository, which is
         // unset here, so the command fails with the documented error.
-        assertEquals(0, dispatcher.execute("git4mc ignore add minecraft:dirt", console));
+        assertEquals(0, dispatcher.execute("git4mc gitignore add minecraft:dirt", console));
         assertTrue(failureText(console).stream().anyMatch(line ->
                 line.contains("No git4mc workspace repository is selected")));
     }

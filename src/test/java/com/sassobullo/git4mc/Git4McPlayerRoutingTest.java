@@ -12,6 +12,7 @@ import net.minecraft.commands.CommandBuildContext;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.component.DataComponentMap;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
@@ -32,8 +33,10 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.blockscan.BoxBlockMatcher;
 import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.AABB;
@@ -238,7 +241,7 @@ class Git4McPlayerRoutingTest {
                 line.contains("No git4mc workspace repository is selected")));
     }
 
-    // --- acceptance: select/use routing (player vs console) ------------------
+    // --- acceptance: select routing (player vs console, task 52) --------------
 
     @Test
     void playerSelectTeleportsOnlyRequestingPlayerAndConsoleWritesTheServerDefault()
@@ -284,24 +287,25 @@ class Git4McPlayerRoutingTest {
                 anyDouble(), any(), anyFloat(), anyFloat(), anyBoolean());
         assertEquals(Optional.empty(), PlayerSelectionSync.selection().repositoryFor(bob.getUUID()));
 
-        // Player use repeats the per-player routing (idempotent re-select:
-        // the foundation is complete, so no further world writes happen and
-        // the teleport repeats).
-        assertEquals(1, dispatcher.execute("git4mc use alpha", aliceSource));
+        // Task 52: select repeats the per-player routing (idempotent
+        // re-select: the foundation is complete, so no further world writes
+        // happen and the teleport repeats). The duplicate use alias is gone.
+        assertEquals(1, dispatcher.execute("git4mc select alpha", aliceSource));
         verify(alice, times(2)).teleportTo(eq(alphaLevel), eq(8.5), eq(1.0), eq(8.5),
                 any(), eq(0f), eq(0f), eq(true));
         assertEquals(Optional.of("alpha"),
                 PlayerSelectionSync.selection().repositoryFor(alice.getUUID()));
 
-        // Console select/use: the explicit repository becomes the new
-        // server default; no player's selection changes, nobody teleports.
+        // Console select (re-run, task 52): the explicit repository remains
+        // the new server default; no player's selection changes, nobody
+        // teleports.
         CommandSourceStack console = consoleSource();
         assertEquals(1, dispatcher.execute("g4m select beta", console));
         assertEquals("beta",
                 Git4McCommands.service(server).workspaceManager().requireActiveRepository());
         assertTrue(sentText(console).stream().anyMatch(line ->
                 line.contains("Selected repository 'beta'.")));
-        assertEquals(1, dispatcher.execute("git4mc use beta", console));
+        assertEquals(1, dispatcher.execute("git4mc select beta", console));
         assertEquals("beta",
                 Git4McCommands.service(server).workspaceManager().requireActiveRepository());
         assertEquals(Optional.of("alpha"),
@@ -317,6 +321,14 @@ class Git4McPlayerRoutingTest {
             throws CommandSyntaxException, IOException {
         createRepositories("alpha");
         writeMetadataRow(ALPHA_ROW);
+        // Task 40: the workspace menu's status entry refreshes the working
+        // file, and the refresh now captures the repository's resolved
+        // destination — alpha's pool region. A real server has the pool
+        // dimension loaded eagerly at startup (task 26), so stub it here:
+        // without the level the status refresh fails explicitly instead of
+        // rendering the menu.
+        stubPoolLevel(DimensionMetadata.dimensionId(POOL_INDEX),
+                new HashMap<>(), new AtomicInteger());
         CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
 
         // (a) Inside alpha's pool dimension both names open alpha's
@@ -422,6 +434,34 @@ class Git4McPlayerRoutingTest {
         ServerChunkCache chunkSource = mock(ServerChunkCache.class, withSettings().stubOnly());
         when(chunkSource.getChunk(anyInt(), anyInt(), anyBoolean())).thenReturn(chunk);
         when(level.getChunkSource()).thenReturn(chunkSource);
+        // Task 40: the workspace-menu status refresh captures the pool region,
+        // and capture scans it through vanilla's block scanner
+        // (StructureTemplate.fillFromWorld -> findBlocksIn). Feed the
+        // in-memory block map through chunk sections exactly like the
+        // BuildSnapshotTest RestoreTestWorld pattern, or the scan resolves to
+        // null instead of the stubbed blocks.
+        when(level.registryAccess()).thenReturn(
+                RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY));
+        when(level.getMinSectionY()).thenReturn(0);
+        when(level.getMaxSectionY()).thenReturn(15);
+        when(level.getChunk(anyInt(), anyInt())).thenReturn(chunk);
+        when(chunk.getMinY()).thenReturn(0);
+        when(chunk.getSectionIndexFromSectionY(anyInt()))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+        when(chunk.getSection(anyInt())).thenAnswer(invocation -> {
+            int sectionY = invocation.getArgument(0);
+            LevelChunkSection section = mock(LevelChunkSection.class, withSettings().stubOnly());
+            when(section.maybeHas(any())).thenReturn(true);
+            when(section.getBlockState(anyInt(), anyInt(), anyInt())).thenAnswer(state ->
+                    blocks.getOrDefault(new BlockPos(
+                            state.<Integer>getArgument(0),
+                            sectionY * 16 + state.<Integer>getArgument(1),
+                            state.<Integer>getArgument(2)), Blocks.AIR.defaultBlockState()));
+            return section;
+        });
+        when(level.findBlocksIn(any(BlockPos.class), any(BlockPos.class)))
+                .thenAnswer(invocation -> new BoxBlockMatcher(
+                        level, invocation.getArgument(0), invocation.getArgument(1)));
         when(level.getBlockState(any(BlockPos.class))).thenAnswer(invocation -> {
             BlockState state = blocks.get(invocation.<BlockPos>getArgument(0).immutable());
             return state != null ? state : Blocks.AIR.defaultBlockState();

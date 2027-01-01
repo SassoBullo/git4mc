@@ -94,7 +94,7 @@ class Git4McStatusWordingTest {
         CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
         CommandSourceStack source = playerSource(player, server);
 
-        assertEquals(1, dispatcher.execute("git4mc status", source));
+        assertEquals(1, dispatcher.execute("git4mc active", source));
 
         assertTrue(messages(source).stream().anyMatch(line ->
                         line.contains("nothing to commit")),
@@ -110,7 +110,7 @@ class Git4McStatusWordingTest {
         CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
         CommandSourceStack source = playerSource(player, server);
 
-        assertEquals(1, dispatcher.execute("git4mc status", source));
+        assertEquals(1, dispatcher.execute("git4mc active", source));
 
         assertTrue(messages(source).stream().anyMatch(line ->
                         line.contains("uncommitted changes: build.snapshot")

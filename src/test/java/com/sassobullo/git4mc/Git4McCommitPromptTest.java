@@ -2,6 +2,7 @@ package com.sassobullo.git4mc;
 
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
+import com.sassobullo.git4mc.gui.Git4McAnvilMenu;
 import com.sassobullo.git4mc.repo.CommitInfo;
 import com.sassobullo.git4mc.repo.RepoManager;
 import com.sassobullo.git4mc.workspace.WorkspaceManager;
@@ -9,6 +10,8 @@ import net.minecraft.SharedConstants;
 import net.minecraft.commands.CommandBuildContext;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.core.HolderLookup;
+import net.minecraft.core.component.DataComponentMap;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.PlayerChatMessage;
@@ -17,6 +20,9 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.world.MenuProvider;
+import net.minecraft.world.entity.EntityEquipment;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.item.Items;
 import org.eclipse.jgit.lib.PersonIdent;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -34,6 +40,7 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -53,19 +60,29 @@ import static org.mockito.Mockito.when;
  * description, so the subject stays the first line shown by {@code log}.
  * {@code -} / {@code cancel} at the description prompt aborts the whole
  * commit (the subject is discarded, nothing is committed), mirroring the
- * release-notes prompt. The inline {@code commit <message>} form stays
- * subject-only.
+ * release-notes prompt. Task 45 extended the inline {@code commit
+ * <message>} form: the first unescaped {@code |} splits subject and
+ * description, {@code \|} is a literal pipe, and a message without an
+ * unescaped pipe stays subject-only as before.
  *
  * <p>Task 32 adds the author checks: a player-source commit records the
  * player identity (display name plus a stable {@code <uuid>@git4mc.local}
  * email) as author and committer, while a console commit defers to the
  * server identity.</p>
  *
+ * <p>Task 49 moved the commit subject from the chat prompt to the anvil GUI
+ * ({@link Git4McAnvilPrompt}): the subject is typed into the anvil and
+ * submitted by taking the result item, while the description stays the chat
+ * prompt described above. The first commit of a repository additionally
+ * gets the {@code initial commit} suggestion advertised when the anvil
+ * opens (the anvil text field cannot be pre-filled server-side).</p>
+ *
  * <p>Mock strategy: committing captures the workspace, which needs a real
  * loaded world, so these tests drive the prompt/composition logic against a
  * mocked service (the {@code Git4McLogHeadMarkerTest} pattern) injected into
  * the command service map; the command tests still use the real dispatcher
- * and the real {@link Git4McTextInput} prompt state machine with a mocked
+ * and the real prompt state machines ({@link Git4McTextInput} for the
+ * description, {@link Git4McAnvilPrompt} for the subject) with a mocked
  * player, and the GUI test invokes the private {@code Git4McGui.promptCommit}
  * — the exact method the "Commit workspace" menu action runs — because
  * reaching it through a chest click requires a real client.</p>
@@ -88,6 +105,12 @@ class Git4McCommitPromptTest {
     static void bootstrapMinecraft() {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+        // Task 49: the commit subject prompt renders the anvil menu with a
+        // paper placeholder; bind the component prototype the ItemStack
+        // constructors require (the Git4McGuiBlockIgnoreTest pattern).
+        BuiltInRegistries.ITEM.listElements()
+                .filter(reference -> reference.value() == Items.PAPER)
+                .forEach(reference -> reference.bindComponents(DataComponentMap.EMPTY));
     }
 
     @BeforeEach
@@ -129,6 +152,7 @@ class Git4McCommitPromptTest {
     @AfterEach
     void tearDown() {
         Git4McTextInput.clear();
+        Git4McAnvilPrompt.clear();
         PlayerSelectionSync.selection().clear(PLAYER_UUID);
         Git4McCommands.close(server);
     }
@@ -137,11 +161,19 @@ class Git4McCommitPromptTest {
     void commandCommitPromptComposesSubjectAndDescription() throws CommandSyntaxException {
         CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
         assertEquals(1, dispatcher.execute("git4mc commit", playerSource(player, server)));
-        assertTrue(Git4McTextInput.isPending(player));
+        // Task 49: the subject is an anvil prompt now; only the description
+        // below stays a chat prompt.
+        assertTrue(Git4McAnvilPrompt.isPending(player));
+        assertTrue(sentText(player).stream().anyMatch(line ->
+                        line.equals("Suggestion: initial commit")),
+                "the first commit advertises 'initial commit' (the anvil field "
+                        + "cannot be pre-filled server-side)");
 
         // The subject answer starts the description prompt (task 31), which
         // advertises the 'none' sentinel like the release-notes prompt.
-        assertFalse(allowChat("Add a farm"));
+        submitAnvilValue(0, "Add a farm");
+        assertFalse(Git4McAnvilPrompt.isPending(player), "the take consumes the anvil record");
+        assertTrue(Git4McTextInput.isPending(player));
         assertTrue(sentText(player).stream().anyMatch(line ->
                 line.equals("Commit description ('none' for no description)")));
 
@@ -157,12 +189,34 @@ class Git4McCommitPromptTest {
     @Test
     void commandCommitPromptNoneMeansSubjectOnly() throws CommandSyntaxException {
         CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
-        assertEquals(1, dispatcher.execute("git4mc commit", playerSource(player, server)));
+        // Task 49 coverage: the prompt flow is identical under the /g4m root.
+        assertEquals(1, dispatcher.execute("g4m commit", playerSource(player, server)));
 
-        assertFalse(allowChat("Only a subject"));
+        submitAnvilValue(0, "Only a subject");
         assertFalse(allowChat("none"));
         assertFalse(Git4McTextInput.isPending(player));
         verify(repoManager).commitSnapshot(eq(REPOSITORY), eq("Only a subject"), any(), any());
+    }
+
+    @Test
+    void permissionLostAfterTheSubjectAnvilOpenedBlocksTheSubmit() throws CommandSyntaxException {
+        CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
+        assertEquals(1, dispatcher.execute("git4mc commit", playerSource(player, server)));
+        assertTrue(Git4McAnvilPrompt.isPending(player));
+
+        // Level-2 enforcement at the anvil boundary: the submit wrapper
+        // re-checks canUse exactly like the chat prompt does, so a player
+        // who lost operator level mid-prompt cannot commit through the take.
+        when(player.permissions()).thenReturn(PermissionSet.NO_PERMISSIONS);
+        submitAnvilValue(0, "subject after permission loss");
+
+        assertTrue(sentText(player).stream().anyMatch(line ->
+                line.contains("You do not have permission")));
+        verify(repoManager, never()).commitSnapshot(anyString(), anyString(), any(), any());
+        assertFalse(Git4McTextInput.isPending(player),
+                "the denied subject never reaches the description prompt");
+        assertFalse(Git4McAnvilPrompt.isPending(player),
+                "the consumed take leaves no pending record behind");
     }
 
     @Test
@@ -171,7 +225,9 @@ class Git4McCommitPromptTest {
         CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
         assertEquals(1, dispatcher.execute("git4mc commit", playerSource(player, server)));
 
-        assertFalse(allowChat("Subject that will be discarded"));
+        // Task 49: the subject was already submitted through the anvil take;
+        // the abort below happens at the description chat prompt.
+        submitAnvilValue(0, "Subject that will be discarded");
         // '-' cancels the pending prompt (Git4McTextInput consumes it before
         // the callback): the whole commit is aborted — subject included,
         // mirroring the release flow. The 'cancel' token behaves identically.
@@ -184,11 +240,35 @@ class Git4McCommitPromptTest {
     }
 
     @Test
+    void closingTheSubjectAnvilAbortsTheWholeCommit() throws CommandSyntaxException {
+        CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
+        assertEquals(1, dispatcher.execute("git4mc commit", playerSource(player, server)));
+
+        // Task 49: closing the anvil without taking the result cancels the
+        // subject prompt — the description prompt never opens and nothing is
+        // committed, exactly like a chat '-' cancel.
+        ArgumentCaptor<MenuProvider> provider = ArgumentCaptor.forClass(MenuProvider.class);
+        verify(player, atLeastOnce()).openMenu(provider.capture());
+        Git4McAnvilMenu menu = (Git4McAnvilMenu) provider.getAllValues().get(0)
+                .createMenu(1, new Inventory(player, new EntityEquipment()), player);
+        menu.setItemName("typed but never taken");
+        menu.removed(player);
+
+        assertFalse(Git4McAnvilPrompt.isPending(player));
+        assertFalse(Git4McTextInput.isPending(player),
+                "the cancelled subject never reaches the description prompt");
+        verify(workspaces, never()).captureWorkspace(anyString());
+        verify(repoManager, never()).commitSnapshot(anyString(), anyString(), any(), any());
+        assertTrue(sentText(player).stream().noneMatch(line -> line.contains("Committed ")));
+    }
+
+    @Test
     void inlineCommitMessageStaysSubjectOnly() throws CommandSyntaxException {
         CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
         CommandSourceStack source = playerSource(player, server);
         // Brigadier's greedy-string argument consumes the single separator
-        // space and keeps the rest verbatim.
+        // space and keeps the rest verbatim. Task 45: a message without an
+        // unescaped pipe is still the subject-only compatibility form.
         assertEquals(1, dispatcher.execute(
                 "git4mc commit inline subject text", source));
 
@@ -205,14 +285,186 @@ class Git4McCommitPromptTest {
                 "expected an inline commit success message");
     }
 
+    // ------------------------------------------------------------------
+    // Task 45: the inline "subject | description" delimiter grammar.
+    // ------------------------------------------------------------------
+
+    @Test
+    void inlineCommitSplitsSubjectAndDescriptionUnderBothRoots() throws CommandSyntaxException {
+        CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
+
+        // The approved documented form, under /git4mc ...
+        assertEquals(1, dispatcher.execute(
+                "git4mc commit initial commit | first build", playerSource(player, server)));
+        verify(repoManager).commitSnapshot(
+                eq(REPOSITORY), eq("initial commit\n\nfirst build"), any(), any());
+
+        // ... and the complete /g4m alias.
+        assertEquals(1, dispatcher.execute(
+                "g4m commit second subject | second description", playerSource(player, server)));
+        verify(repoManager).commitSnapshot(
+                eq(REPOSITORY), eq("second subject\n\nsecond description"), any(), any());
+        assertFalse(Git4McTextInput.isPending(player),
+                "the inline delimiter form must never start a chat prompt");
+    }
+
+    @Test
+    void inlineCommitQuotedFieldsStripExactlyOneQuoteLayer() throws CommandSyntaxException {
+        CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
+        // The task's example spells both fields in quotes; greedy-string
+        // keeps them verbatim, so the parser strips one matching layer.
+        assertEquals(1, dispatcher.execute(
+                "git4mc commit \"initial commit\" | \"first build\"", playerSource(player, server)));
+        verify(repoManager).commitSnapshot(
+                eq(REPOSITORY), eq("initial commit\n\nfirst build"), any(), any());
+
+        // An unbalanced quote stays literal text.
+        assertEquals(1, dispatcher.execute(
+                "git4mc commit \"unbalanced subject", playerSource(player, server)));
+        verify(repoManager).commitSnapshot(
+                eq(REPOSITORY), eq("\"unbalanced subject"), any(), any());
+    }
+
+    @Test
+    void inlineCommitEscapedPipeStaysLiteralAndOnlyTheFirstPipeSplits()
+            throws CommandSyntaxException {
+        CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
+        // '\|' is a literal pipe in the subject field.
+        assertEquals(1, dispatcher.execute(
+                "git4mc commit fix bug \\| keep pipe | the description",
+                playerSource(player, server)));
+        verify(repoManager).commitSnapshot(
+                eq(REPOSITORY), eq("fix bug | keep pipe\n\nthe description"), any(), any());
+
+        // Only the first unescaped pipe splits; later pipes stay literal
+        // text inside the description.
+        assertEquals(1, dispatcher.execute(
+                "git4mc commit subject | desc | more pipes", playerSource(player, server)));
+        verify(repoManager).commitSnapshot(
+                eq(REPOSITORY), eq("subject\n\ndesc | more pipes"), any(), any());
+    }
+
+    @Test
+    void inlineCommitEmptyDescriptionIsSubjectOnly() throws CommandSyntaxException {
+        CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
+        // A trailing delimiter with an empty (or whitespace-only) description
+        // field composes a subject-only commit, like a message without any
+        // delimiter at all.
+        assertEquals(1, dispatcher.execute("git4mc commit subject only |", playerSource(player, server)));
+        verify(repoManager).commitSnapshot(eq(REPOSITORY), eq("subject only"), any(), any());
+
+        assertEquals(1, dispatcher.execute(
+                "git4mc commit whitespace subject |    ", playerSource(player, server)));
+        verify(repoManager).commitSnapshot(eq(REPOSITORY), eq("whitespace subject"), any(), any());
+    }
+
+    @Test
+    void inlineCommitLiteralNoneDescriptionIsSubjectOnly() throws CommandSyntaxException {
+        CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
+        // The CLI mirrors the prompt-flow convention: a literal 'none'
+        // description (case-insensitive) means no description. The separate
+        // release-notes 'none' contract is untouched.
+        assertEquals(1, dispatcher.execute(
+                "git4mc commit subject | none", playerSource(player, server)));
+        verify(repoManager).commitSnapshot(eq(REPOSITORY), eq("subject"), any(), any());
+
+        assertEquals(1, dispatcher.execute(
+                "git4mc commit other subject | NoNe", playerSource(player, server)));
+        verify(repoManager).commitSnapshot(eq(REPOSITORY), eq("other subject"), any(), any());
+    }
+
+    @Test
+    void inlineCommitBlankSubjectCommitsNothing() throws CommandSyntaxException {
+        CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
+        CommandSourceStack source = playerSource(player, server);
+        // A malformed message (blank subject, e.g. the delimiter in first
+        // position) fails before anything is captured or committed.
+        assertEquals(0, dispatcher.execute("git4mc commit | the description", source));
+        ArgumentCaptor<Component> captor = ArgumentCaptor.forClass(Component.class);
+        verify(source, atLeastOnce()).sendFailure(captor.capture());
+        assertTrue(captor.getAllValues().stream()
+                        .map(Component::getString)
+                        .anyMatch(line -> line.contains("non-blank subject")),
+                "expected the non-blank subject validation failure");
+        verify(workspaces, never()).captureWorkspace(anyString());
+        verify(repoManager, never()).commitSnapshot(anyString(), anyString(), any(), any());
+    }
+
+    @Test
+    void inlineCommitStaysOperatorGated() {
+        CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
+        // The delimiter form adds no new permission surface: a source below
+        // gamemaster level cannot reach the inline commit argument either.
+        CommandSourceStack denied = mock(CommandSourceStack.class);
+        when(denied.permissions()).thenReturn(PermissionSet.NO_PERMISSIONS);
+        assertThrows(CommandSyntaxException.class,
+                () -> dispatcher.execute("git4mc commit subject | description", denied));
+    }
+
+    @Test
+    void inlineCommitWithDelimiterKeepsTheIdentityRouting() throws CommandSyntaxException {
+        CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
+        // Task 32 routing is unchanged by task 45: the player form records
+        // the player identity, the console form defers to the server.
+        assertEquals(1, dispatcher.execute(
+                "git4mc commit player subject | player description", playerSource(player, server)));
+        ArgumentCaptor<PersonIdent> identity = ArgumentCaptor.forClass(PersonIdent.class);
+        verify(repoManager).commitSnapshot(
+                eq(REPOSITORY), eq("player subject\n\nplayer description"), any(), identity.capture());
+        assertEquals("Steve", identity.getValue().getName());
+        assertEquals(PLAYER_UUID + "@git4mc.local", identity.getValue().getEmailAddress());
+
+        assertEquals(1, dispatcher.execute(
+                "git4mc commit console subject | console description", consoleSource(server)));
+        ArgumentCaptor<PersonIdent> consoleIdentity = ArgumentCaptor.forClass(PersonIdent.class);
+        verify(repoManager).commitSnapshot(
+                eq(REPOSITORY), eq("console subject\n\nconsole description"), any(),
+                consoleIdentity.capture());
+        assertNull(consoleIdentity.getValue());
+    }
+
+    @Test
+    void parseInlineCommitMessageDefinesTheGrammar() {
+        // No delimiter: subject-only, exactly the compatibility form.
+        Git4McCommands.InlineCommitMessage plain =
+                Git4McCommands.parseInlineCommitMessage("just a subject");
+        assertEquals("just a subject", plain.subject());
+        assertNull(plain.description());
+
+        // Both fields are trimmed; inner spacing is preserved.
+        Git4McCommands.InlineCommitMessage spaced = Git4McCommands.parseInlineCommitMessage(
+                "  spaced subject  |  spaced   description  ");
+        assertEquals("spaced subject", spaced.subject());
+        assertEquals("spaced   description", spaced.description());
+
+        // An escaped pipe before any delimiter stays a literal pipe in the
+        // subject; a backslash before any other character is literal too.
+        Git4McCommands.InlineCommitMessage escaped =
+                Git4McCommands.parseInlineCommitMessage("\\| leading pipe");
+        assertEquals("| leading pipe", escaped.subject());
+        assertNull(escaped.description());
+        Git4McCommands.InlineCommitMessage windowsPath =
+                Git4McCommands.parseInlineCommitMessage("C:\\tools | desc");
+        assertEquals("C:\\tools", windowsPath.subject());
+        assertEquals("desc", windowsPath.description());
+
+        // Empty or null input has no subject and is malformed.
+        assertThrows(IllegalArgumentException.class,
+                () -> Git4McCommands.parseInlineCommitMessage(null));
+        assertThrows(IllegalArgumentException.class,
+                () -> Git4McCommands.parseInlineCommitMessage("   "));
+        assertThrows(IllegalArgumentException.class,
+                () -> Git4McCommands.parseInlineCommitMessage("  |  "));
+    }
+
     @Test
     void guiCommitPromptComposesSubjectAndDescription() throws Exception {
         invokePromptCommit();
-        assertTrue(Git4McTextInput.isPending(player));
+        // Task 49: the GUI commit subject is an anvil prompt too.
+        assertTrue(Git4McAnvilPrompt.isPending(player));
 
-        assertFalse(allowChat("gui subject"));
-        assertTrue(sentText(player).stream().anyMatch(line ->
-                line.equals("Commit description ('none' for no description)")));
+        submitAnvilValue(0, "gui subject");
+        assertTrue(Git4McTextInput.isPending(player));
 
         // The GUI path accepts the sentinel case-insensitively like the
         // command path; an ordinary answer composes subject + blank line + body.
@@ -230,7 +482,7 @@ class Git4McCommitPromptTest {
     void guiCommitPromptNoneMeansSubjectOnly() throws Exception {
         invokePromptCommit();
 
-        assertFalse(allowChat("gui subject only"));
+        submitAnvilValue(0, "gui subject only");
         assertFalse(allowChat("NONE"));
         assertFalse(Git4McTextInput.isPending(player));
         verify(repoManager).commitSnapshot(eq(REPOSITORY), eq("gui subject only"), any(), any());
@@ -272,7 +524,7 @@ class Git4McCommitPromptTest {
     void guiCommitRecordsThePlayerAsAuthor() throws Exception {
         invokePromptCommit();
 
-        assertFalse(allowChat("gui author subject"));
+        submitAnvilValue(0, "gui author subject");
         assertFalse(allowChat("none"));
         ArgumentCaptor<PersonIdent> identity = ArgumentCaptor.forClass(PersonIdent.class);
         verify(repoManager).commitSnapshot(
@@ -297,6 +549,22 @@ class Git4McCommitPromptTest {
                 CommandBuildContext.class, String.class);
         promptCommit.setAccessible(true);
         promptCommit.invoke(null, player, service, mock(CommandBuildContext.class), REPOSITORY);
+    }
+
+    /**
+     * Materializes the anvil menu shown to the player at the given 0-based
+     * {@code openMenu} index (the {@code Git4McGuiBlockIgnoreTest} pattern)
+     * and submits {@code value} through the prompt's take gate.
+     */
+    private void submitAnvilValue(int menuIndex, String value) {
+        ArgumentCaptor<MenuProvider> provider = ArgumentCaptor.forClass(MenuProvider.class);
+        verify(player, atLeastOnce()).openMenu(provider.capture());
+        Inventory inventory = new Inventory(player, new EntityEquipment());
+        Git4McAnvilMenu menu = (Git4McAnvilMenu) provider.getAllValues().get(menuIndex)
+                .createMenu(menuIndex + 1, inventory, player);
+        menu.setItemName(value);
+        assertTrue(Git4McAnvilPrompt.allowsTake(menu, player));
+        Git4McAnvilPrompt.complete(menu, player);
     }
 
     /** Puts the mocked service into the command service map for this server. */

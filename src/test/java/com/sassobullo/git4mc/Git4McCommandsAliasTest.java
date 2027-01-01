@@ -157,15 +157,68 @@ class Git4McCommandsAliasTest {
         CommandSourceStack console = consoleSource();
         when(console.getServer()).thenReturn(server);
 
-        // Both alias spellings of the repository listing reach the same
-        // service-backed logic as their /git4mc equivalents.
+        // Task 52: repositories is the single listing command under both
+        // roots (the duplicate repos alias was removed); both spellings
+        // reach the same service-backed logic as their /git4mc equivalent.
         assertEquals(1, dispatcher.execute("g4m repositories", console));
-        assertEquals(1, dispatcher.execute("g4m repos", console));
         assertEquals(1, dispatcher.execute("git4mc repositories", console));
         long aliasHits = sentText(console).stream()
                 .filter(line -> line.contains("No git4mc repositories exist yet"))
                 .count();
-        assertEquals(3, aliasHits, "each invocation should list the empty repository set");
+        assertEquals(2, aliasHits, "each invocation should list the empty repository set");
+    }
+
+    @Test
+    void duplicateAliasesAreRemovedFromBothRoots() throws Exception {
+        CommandDispatcher<CommandSourceStack> dispatcher = registerCommands();
+        CommandSourceStack console = consoleSource();
+
+        // Task 52: init, select, repositories, and active are the canonical
+        // names. The duplicate create/use/repos/status literals are gone from
+        // both roots: not registered, not suggested, and executing them
+        // fails to parse.
+        for (String removed : new String[] {"create", "use", "repos", "status"}) {
+            assertNull(dispatcher.getRoot()
+                            .getChild(Git4McCommands.COMMAND_NAME).getChild(removed),
+                    "/git4mc " + removed + " must not be registered");
+            assertNull(dispatcher.getRoot()
+                            .getChild(Git4McCommands.ALIAS_NAME).getChild(removed),
+                    "/g4m " + removed + " must not be registered");
+            assertThrows(CommandSyntaxException.class,
+                    () -> dispatcher.execute("git4mc " + removed, console));
+            assertThrows(CommandSyntaxException.class,
+                    () -> dispatcher.execute("g4m " + removed, console));
+            assertFalse(suggestionTexts(dispatcher, "git4mc ", console).contains(removed),
+                    removed + " must not be suggested under /git4mc");
+            assertFalse(suggestionTexts(dispatcher, "g4m ", console).contains(removed),
+                    removed + " must not be suggested under /g4m");
+        }
+        for (String canonical : new String[] {"init", "select", "repositories", "active"}) {
+            assertNotNull(dispatcher.getRoot()
+                    .getChild(Git4McCommands.COMMAND_NAME).getChild(canonical),
+                    "/git4mc " + canonical + " must remain registered");
+            assertNotNull(dispatcher.getRoot()
+                    .getChild(Git4McCommands.ALIAS_NAME).getChild(canonical),
+                    "/g4m " + canonical + " must remain registered");
+            assertTrue(suggestionTexts(dispatcher, "git4mc ", console).contains(canonical),
+                    canonical + " must remain suggested under /git4mc");
+            assertTrue(suggestionTexts(dispatcher, "g4m ", console).contains(canonical),
+                    canonical + " must remain suggested under /g4m");
+        }
+
+        // The help text advertises the canonical names only.
+        CommandSourceStack helpSource = consoleSource();
+        assertEquals(1, dispatcher.execute("git4mc help", helpSource));
+        List<String> lines = sentText(helpSource);
+        assertTrue(lines.stream().anyMatch(line ->
+                line.equals("/git4mc init <repo>")), "help should list the canonical init line");
+        assertTrue(lines.stream().anyMatch(line ->
+                line.equals("/git4mc select <repo> | repositories | active")),
+                "help should list the canonical select/repositories/active line");
+        assertTrue(lines.stream().noneMatch(line ->
+                line.contains("create <repo>") || line.contains("use <repo>")
+                        || line.contains("| repos |") || line.contains("active | status")),
+                "help must not advertise the removed duplicates");
     }
 
     @Test

@@ -1,5 +1,6 @@
 package com.sassobullo.git4mc;
 
+import com.sassobullo.git4mc.gui.Git4McAnvilMenu;
 import com.sassobullo.git4mc.gui.GitChestMenu;
 import com.sassobullo.git4mc.repo.RepoInfo;
 import com.sassobullo.git4mc.repo.RepoManager;
@@ -69,6 +70,11 @@ import static org.mockito.Mockito.when;
  * (the {@code Git4McReleasePromptTest} pattern) to prove the persisted v2
  * metadata round trip and the restart restore.  Actual client rendering of
  * the icons remains real-client verification.</p>
+ *
+ * <p>Task 49 moved the icon prompt from chat to the anvil GUI
+ * ({@link Git4McAnvilPrompt}): the block state is typed into the anvil and
+ * submitted by taking the result item; an already configured icon is
+ * advertised as the suggestion (the anvil field cannot be pre-filled).</p>
  */
 class Git4McGuiRepositoryIconTest {
     private static final UUID PLAYER_UUID =
@@ -105,7 +111,12 @@ class Git4McGuiRepositoryIconTest {
                 Items.GRASS_BLOCK, Items.ARROW, Items.BARRIER,
                 Blocks.STONE.asItem(), Blocks.OAK_STAIRS.asItem(),
                 // Task 38: the workspace menu now renders the delete action.
-                Items.TNT);
+                Items.TNT,
+                // Task 46/47: the workspace ".gitignore" action renders as paper.
+                Items.PAPER,
+                // Task 35: the workspace "Base configuration" action renders
+                // as bricks.
+                Items.BRICKS);
         BuiltInRegistries.ITEM.listElements()
                 .filter(reference -> menuItems.contains(reference.value()))
                 .forEach(reference -> reference.bindComponents(DataComponentMap.EMPTY));
@@ -131,6 +142,7 @@ class Git4McGuiRepositoryIconTest {
     @AfterEach
     void tearDown() {
         Git4McTextInput.clear();
+        Git4McAnvilPrompt.clear();
         Git4McCommands.close(server);
     }
 
@@ -172,40 +184,38 @@ class Git4McGuiRepositoryIconTest {
         assertTrue(sentText(player).stream().anyMatch(line ->
                 line.contains("Selected repository 'demo' and teleported to its workspace.")));
 
-        // The click opens the workspace menu, which carries the icon actions.
+        // The click opens the workspace menu, which carries the icon action.
+        // Task 44: the reset button is gone; slot 18 stays empty while the
+        // set-icon lantern remains in slot 17.
         GitChestMenu workspace = materializedMenu(1, 2);
         assertEquals(Items.LANTERN, workspace.getItem(17).getItem());
-        assertEquals(Items.CHEST, workspace.getItem(18).getItem());
+        assertEquals(net.minecraft.world.item.ItemStack.EMPTY, workspace.getItem(18));
     }
 
     @Test
-    void workspaceMenuConfiguresTheIconThroughAPromptAndResetsIt() {
+    void workspaceMenuConfiguresTheIconThroughAPrompt() {
         Git4McService mocked = iconMockService(Optional.empty(), Optional.empty());
         Git4McGui.openWorkspace(player, mocked, buildContext, "demo");
         GitChestMenu menu = materializedMenu(0, 1);
 
         assertEquals(Items.LANTERN, menu.getItem(17).getItem());
-        assertEquals(Items.CHEST, menu.getItem(18).getItem());
+        // Task 44: no reset button remains in the workspace menu.
+        assertEquals(net.minecraft.world.item.ItemStack.EMPTY, menu.getItem(18));
         // The other workspace actions and navigation are unchanged.
         assertEquals(Items.STRUCTURE_BLOCK, menu.getItem(16).getItem());
         assertEquals(Items.CHEST, menu.getItem(22).getItem());
         assertEquals(Items.ARROW, menu.getItem(23).getItem());
 
-        // Clicking "Set repository icon" starts the chat prompt, and a valid
-        // block-state answer persists only the normalized block registry ID:
-        // the list renders the block's item form, which ignores properties.
+        // Clicking "Set repository icon" starts the anvil prompt (task 49),
+        // and a valid block-state answer persists only the normalized block
+        // registry ID: the list renders the block's item form, which
+        // ignores properties. Menu order: workspace #0, anvil #1.
         menu.clicked(17, 0, ContainerInput.PICKUP, player);
-        assertTrue(Git4McTextInput.isPending(player));
-        assertFalse(allowChat("minecraft:oak_stairs[facing=north]"));
+        assertTrue(Git4McAnvilPrompt.isPending(player));
+        submitAnvilValue(1, "minecraft:oak_stairs[facing=north]");
         verify(mocked).setRepositoryIcon("demo", "minecraft:oak_stairs");
         assertTrue(sentText(player).stream().anyMatch(line ->
                 line.contains("Repository icon for 'demo' set to minecraft:oak_stairs.")));
-
-        // Clicking "Reset repository icon" restores the default.
-        menu.clicked(18, 0, ContainerInput.PICKUP, player);
-        verify(mocked).clearRepositoryIcon("demo");
-        assertTrue(sentText(player).stream().anyMatch(line ->
-                line.contains("Reset the repository icon for 'demo'")));
     }
 
     @Test
@@ -215,43 +225,46 @@ class Git4McGuiRepositoryIconTest {
         GitChestMenu menu = materializedMenu(0, 1);
 
         menu.clicked(17, 0, ContainerInput.PICKUP, player);
-        assertTrue(Git4McTextInput.isPending(player));
-        assertFalse(allowChat("minecraft:not_a_block"));
+        assertTrue(Git4McAnvilPrompt.isPending(player));
+        submitAnvilValue(1, "minecraft:not_a_block");
 
-        // The rejected answer never reaches the persisted setting, the prompt
-        // completes with an error, and the menu stays usable.
+        // The rejected answer never reaches the persisted setting; the take
+        // still consumed the prompt (the error replaces the cancel path).
         verify(mocked, never()).setRepositoryIcon(anyString(), anyString());
-        assertFalse(Git4McTextInput.isPending(player));
+        assertFalse(Git4McAnvilPrompt.isPending(player));
         assertTrue(sentText(player).stream().anyMatch(line ->
                 line.contains("Invalid block state")));
     }
 
     @Test
-    void iconPromptPersistsTheV2FormatAndRestoresAfterRestart() throws Exception {
+    void iconPromptPersistsTheV3FormatAndRestoresAfterRestart() throws Exception {
         // The real-service flow runs the exact private method the "Set
         // repository icon" menu action invokes (the Git4McReleasePromptTest
-        // pattern) against a real save below the temp directory.
+        // pattern) against a real save below the temp directory. Task 49:
+        // the prompt is an anvil.
         Method promptIcon = Git4McGui.class.getDeclaredMethod(
                 "promptIcon", ServerPlayer.class, Git4McService.class,
                 CommandBuildContext.class, String.class);
         promptIcon.setAccessible(true);
         promptIcon.invoke(null, player, service, buildContext, "demo");
-        assertTrue(Git4McTextInput.isPending(player));
+        assertTrue(Git4McAnvilPrompt.isPending(player));
 
-        assertFalse(allowChat("minecraft:oak_stairs[facing=north]"));
-        assertFalse(Git4McTextInput.isPending(player));
+        // Anvil #0; the callback reopens the workspace menu as #1.
+        submitAnvilValue(0, "minecraft:oak_stairs[facing=north]");
+        assertFalse(Git4McAnvilPrompt.isPending(player));
         assertEquals(Optional.of("minecraft:oak_stairs"), service.repositoryIcon("demo"));
         assertTrue(sentText(player).stream().anyMatch(line ->
                 line.contains("Repository icon for 'demo' set to minecraft:oak_stairs.")));
 
-        // The persisted state uses the v2 header and the nine-field row with
-        // the normalized block registry ID.
+        // The persisted state uses the v3 header (task 35) and the
+        // ten-field row with the normalized block registry ID and the empty
+        // default foundation-material field.
         Path stateFile = tempDir.resolve(STATE_FILE);
         List<String> lines = Files.readAllLines(stateFile, StandardCharsets.UTF_8);
         assertEquals(2, lines.size());
-        assertEquals("# git4mc dimension metadata v2", lines.get(0));
+        assertEquals("# git4mc dimension metadata v3", lines.get(0));
         assertEquals(DimensionMetadata.hashPoolIndex("demo") + "\tdemo\t0\t0\t0\t64\t256\t64"
-                + "\tminecraft:oak_stairs", lines.get(1));
+                + "\tminecraft:oak_stairs\t", lines.get(1));
 
         // A fresh service below the same save — a server restart — restores
         // the icon.
@@ -260,9 +273,10 @@ class Git4McGuiRepositoryIconTest {
         assertEquals(Optional.of("minecraft:oak_stairs"), restarted.repositoryIcon("demo"));
 
         // Invalid block input is rejected at the GUI boundary without
-        // changing the saved setting.
+        // changing the saved setting. Menus so far: anvil #0, the workspace
+        // menu the callback reopened #1 — the invalid attempt is anvil #2.
         promptIcon.invoke(null, player, restarted, buildContext, "demo");
-        assertFalse(allowChat("minecraft:not_a_block"));
+        submitAnvilValue(2, "minecraft:not_a_block");
         assertEquals(Optional.of("minecraft:oak_stairs"), restarted.repositoryIcon("demo"));
         assertTrue(sentText(player).stream().anyMatch(line ->
                 line.contains("Invalid block state")));
@@ -271,9 +285,9 @@ class Git4McGuiRepositoryIconTest {
         // instead of crashing it.
         restarted.setRepositoryIcon("demo", "notablock");
         openRepositoryList(restarted);
-        // Menu 0 was the workspace menu reopened by the prompt callback;
-        // menu 1 is the repository list.
-        GitChestMenu menu = materializedMenu(1, 1);
+        // The repository list is the fourth menu opened (anvil #0, workspace
+        // #1, anvil #2, list #3).
+        GitChestMenu menu = materializedMenu(3, 1);
         assertEquals(Items.WRITABLE_BOOK, menu.getItem(0).getItem());
         assertEquals(Items.CHEST, menu.getItem(1).getItem());
 
@@ -316,6 +330,26 @@ class Git4McGuiRepositoryIconTest {
         Inventory inventory = new Inventory(player, new EntityEquipment());
         return (GitChestMenu) provider.getAllValues().get(menuIndex)
                 .createMenu(containerId, inventory, player);
+    }
+
+    /**
+     * Materializes the anvil prompt menu shown to the player at the given
+     * 0-based {@code openMenu} index (task 49).
+     */
+    private Git4McAnvilMenu materializedAnvil(int menuIndex) {
+        ArgumentCaptor<MenuProvider> provider = ArgumentCaptor.forClass(MenuProvider.class);
+        verify(player, atLeast(menuIndex + 1)).openMenu(provider.capture());
+        Inventory inventory = new Inventory(player, new EntityEquipment());
+        return (Git4McAnvilMenu) provider.getAllValues().get(menuIndex)
+                .createMenu(menuIndex + 1, inventory, player);
+    }
+
+    /** Submits {@code value} through the anvil prompt at the given index. */
+    private void submitAnvilValue(int menuIndex, String value) {
+        Git4McAnvilMenu menu = materializedAnvil(menuIndex);
+        menu.setItemName(value);
+        assertTrue(Git4McAnvilPrompt.allowsTake(menu, player));
+        Git4McAnvilPrompt.complete(menu, player);
     }
 
     private boolean allowChat(String text) {

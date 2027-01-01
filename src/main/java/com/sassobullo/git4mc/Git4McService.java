@@ -9,7 +9,11 @@ import com.sassobullo.git4mc.repo.StatusInfo;
 import com.sassobullo.git4mc.workspace.BlockIgnoreStore;
 import com.sassobullo.git4mc.workspace.BuildSnapshot;
 import com.sassobullo.git4mc.workspace.DimensionMetadata;
+import com.sassobullo.git4mc.workspace.EntityPreset;
+import com.sassobullo.git4mc.workspace.EntityPresetStore;
 import com.sassobullo.git4mc.workspace.WorkspaceManager;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Vec3i;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.storage.LevelResource;
@@ -48,6 +52,8 @@ public final class Git4McService implements AutoCloseable {
     private final DimensionMetadata dimensionMetadata;
     /** Task 30 (GitHub issue #1): the per-repository block ignore store. */
     private final BlockIgnoreStore blockIgnores;
+    /** Task 48: the per-repository entity capture preset store. */
+    private final EntityPresetStore entityPresets;
     private final Path exportDirectory;
     private final Path httpConfigFile;
 
@@ -72,7 +78,12 @@ public final class Git4McService implements AutoCloseable {
         // releases, exports, and status — consults it, and into the service
         // so commands and GUIs configure it.
         this.blockIgnores = BlockIgnoreStore.forStateDirectory(stateDirectory);
-        this.workspaces = new WorkspaceManager(server, repositories, dimensionMetadata, blockIgnores);
+        // Task 48: the entity capture preset store is the versioned companion
+        // of the block ignore list below the same state directory; existing
+        // installations have no preset file and default to none.
+        this.entityPresets = EntityPresetStore.forStateDirectory(stateDirectory);
+        this.workspaces = new WorkspaceManager(server, repositories, dimensionMetadata,
+                blockIgnores, entityPresets);
         this.exportDirectory = stateDirectory.resolve("schematics");
         this.httpConfigFile = stateDirectory.resolve(HTTP_CONFIG_FILE);
         this.httpConfig = loadHttpConfig();
@@ -172,9 +183,101 @@ public final class Git4McService implements AutoCloseable {
         dimensionMetadata.setIcon(repository, blockIdentifier);
     }
 
-    /** Resets the repository's display icon to the default representation. */
-    public void clearRepositoryIcon(String repository) {
-        dimensionMetadata.clearIcon(repository);
+    // Task 44: the reset/clear facade (clearRepositoryIcon) was removed
+    // together with DimensionMetadata.clearIcon.  Setting an icon remains the
+    // only icon mutation; repositories without one use the default chest.
+
+    /**
+     * Task 35 (GitHub issue #7): returns the persisted foundation material
+     * block identifier for a repository, or empty when the repository uses
+     * the default bedrock foundation.  The identifier is resolved to a
+     * registry block when the foundation is laid, which falls back to
+     * bedrock for unresolvable values; the metadata store enforces only the
+     * basic storage constraints (same contract as the display icon).  Task
+     * 35 design change (2027-01-01): the reserved {@link
+     * DimensionMetadata#NO_PLATFORM_MATERIAL} sentinel is a valid persisted
+     * value — the repository has no foundation layer and nothing is laid.
+     */
+    public Optional<String> foundationMaterial(String repository) {
+        return dimensionMetadata.entryIfPresent(repository)
+                .map(DimensionMetadata.Entry::material);
+    }
+
+    /**
+     * Task 35: persists {@code material} as the repository's foundation
+     * material.  Callers must validate the identifier against the block
+     * registry first (or accept the reserved {@link
+     * DimensionMetadata#NO_PLATFORM_MATERIAL} no-platform sentinel, which
+     * the registry does not define); the metadata store enforces only the
+     * basic storage constraints.  The change takes effect on the next
+     * explicit reset or foundation laying — an existing complete foundation
+     * is never rewritten by the change alone.
+     */
+    public void setFoundationMaterial(String repository, String material) {
+        dimensionMetadata.setFoundationMaterial(repository, material);
+    }
+
+    /**
+     * Task 35: the combined base configuration of a repository — its
+     * workspace bounds, whose origin Y is the foundation/platform level and
+     * whose size carries the platform height and the footprint dimensions —
+     * or empty when the repository has no pool assignment yet.  An
+     * unassigned repository operates with
+     * {@link DimensionMetadata.Bounds#defaultBounds()} and the default
+     * bedrock foundation.
+     */
+    public Optional<DimensionMetadata.Bounds> workspaceBounds(String repository) {
+        return dimensionMetadata.entryIfPresent(repository)
+                .map(DimensionMetadata.Entry::bounds);
+    }
+
+    /**
+     * Task 35: sets the repository's full workspace bounds (origin plus
+     * size) and persists the result.  The bounds are validated before any
+     * state changes — the origin stays within the workspace dimension's Y
+     * range, every size component is positive, the footprint stays within
+     * the maximum footprint, and the block volume stays within the maximum
+     * block volume.  The new bounds take effect on the next workspace
+     * operation; an existing foundation or build is never moved, resized,
+     * or erased by a bounds change alone.
+     */
+    public void setWorkspaceBounds(String repository, DimensionMetadata.Bounds bounds) {
+        dimensionMetadata.setBounds(repository, bounds);
+    }
+
+    /**
+     * Task 35: moves only the foundation/platform Y level — the bounds
+     * origin Y — keeping the current X/Z origin and size.  An unassigned
+     * repository is measured against
+     * {@link DimensionMetadata.Bounds#defaultBounds()}.  Validation happens
+     * as in {@link #setWorkspaceBounds}.
+     */
+    public void setFoundationYLevel(String repository, int foundationYLevel) {
+        DimensionMetadata.Bounds current = currentBounds(repository);
+        dimensionMetadata.setBounds(repository, new DimensionMetadata.Bounds(
+                new BlockPos(current.origin().getX(), foundationYLevel,
+                        current.origin().getZ()),
+                current.size()));
+    }
+
+    /**
+     * Task 35: changes only the base size — the bounds size (platform
+     * height and footprint dimensions) — keeping the current origin.  An
+     * unassigned repository is measured against
+     * {@link DimensionMetadata.Bounds#defaultBounds()}.  Validation happens
+     * as in {@link #setWorkspaceBounds}.
+     */
+    public void setBaseSize(String repository, Vec3i size) {
+        DimensionMetadata.Bounds current = currentBounds(repository);
+        dimensionMetadata.setBounds(repository,
+                new DimensionMetadata.Bounds(current.origin(), size));
+    }
+
+    /** The repository's persisted bounds, or the defaults it would receive. */
+    private DimensionMetadata.Bounds currentBounds(String repository) {
+        return dimensionMetadata.entryIfPresent(repository)
+                .map(DimensionMetadata.Entry::bounds)
+                .orElse(DimensionMetadata.Bounds.defaultBounds());
     }
 
     /**
@@ -223,6 +326,33 @@ public final class Git4McService implements AutoCloseable {
         blockIgnores.clear(repository);
     }
 
+    /**
+     * Task 48: returns the persisted entity preset store below the save's
+     * state directory.  Capture consults it through the workspace manager;
+     * commands and GUIs configure it through the methods below.
+     */
+    public EntityPresetStore entityPresets() {
+        return entityPresets;
+    }
+
+    /**
+     * Task 48: returns the repository's entity capture preset, or
+     * {@link EntityPreset#NONE} when the repository has not chosen one.
+     */
+    public EntityPreset entityPreset(String repository) {
+        return entityPresets.preset(repository);
+    }
+
+    /**
+     * Task 48: selects {@code preset} for the repository, replacing the
+     * previous selection: new captures omit preset-matching entities,
+     * existing snapshots keep them.  Players are never captured under any
+     * preset.
+     */
+    public void setEntityPreset(String repository, EntityPreset preset) {
+        entityPresets.set(repository, preset);
+    }
+
     public Path exportDirectory() {
         return exportDirectory;
     }
@@ -259,7 +389,10 @@ public final class Git4McService implements AutoCloseable {
         // The world is the source of truth for uncommitted edits.  Refresh the
         // working file before asking Git for status; otherwise a block placed
         // after the last commit is incorrectly reported as a clean tree.
-        if (workspaces.layout().isAssigned(validRepository)) {
+        // Task 40: the refresh covers pool-only assignments too — the capture
+        // resolves the repository's single destination (its pool dimension
+        // when assigned, the legacy shared region otherwise).
+        if (workspaces.isAssigned(validRepository)) {
             workspaces.captureWorkspace(validRepository);
         }
         return repositories.status(validRepository);

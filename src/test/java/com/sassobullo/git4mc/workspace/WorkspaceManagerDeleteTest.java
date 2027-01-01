@@ -205,7 +205,14 @@ class WorkspaceManagerDeleteTest {
         AtomicInteger sharedWrites = new AtomicInteger();
         stubSharedLevel(sharedBlocks, sharedWrites);
         repositories.createRepository("legacy");
-        manager.selectWorkspace("legacy");
+        // Task 40: with a dimension-metadata store present, a fresh select
+        // pool-assigns the repository, so the legacy shared-workspace path is
+        // only reachable through the documented legacy-only behavior. Exercise
+        // it with a metadata-less manager (the legacy constructor contract),
+        // sharing the layout and ignore store so the delete assertions below
+        // observe the same durable state.
+        WorkspaceManager legacyManager = legacyManager();
+        legacyManager.selectWorkspace("legacy");
         assertEquals(4096, sharedWrites.get(), "the legacy foundation must be laid first");
         blockIgnores.add("legacy", "minecraft:stone");
         // The bystander selected the repository but stands elsewhere; their
@@ -213,7 +220,7 @@ class WorkspaceManagerDeleteTest {
         PlayerSelectionSync.selection().select(Bystander, "legacy");
         int writesAfterInitialization = sharedWrites.get();
 
-        manager.deleteRepository("legacy");
+        legacyManager.deleteRepository("legacy");
 
         // Git data and logical entries are gone.
         assertFalse(Files.exists(repositories.repositoryDirectory("legacy")));
@@ -221,7 +228,7 @@ class WorkspaceManagerDeleteTest {
         assertTrue(metadata.entryIfPresent("legacy").isEmpty());
         // The server-global active selection must not keep pointing at the
         // deleted repository.
-        assertNull(manager.activeRepository());
+        assertNull(legacyManager.activeRepository());
         assertTrue(PlayerSelectionSync.selection().repositoryFor(Bystander).isEmpty());
         // The shared dimension was never touched: no writes beyond the
         // foundation, and the foundation blocks still exist.
@@ -229,7 +236,7 @@ class WorkspaceManagerDeleteTest {
                 "a legacy delete must not write into the shared dimension");
         // The legacy region origin is derived from the hash slot, so check
         // the foundation at the assigned region, not at the world origin.
-        WorkspaceLayout.Region region = manager.layout().regionFor("legacy");
+        WorkspaceLayout.Region region = legacyManager.layout().regionFor("legacy");
         assertEquals(Blocks.BEDROCK.defaultBlockState(), sharedBlocks.get(region.origin()),
                 "the legacy region foundation must be left untouched");
         assertEquals(Blocks.BEDROCK.defaultBlockState(),
@@ -237,7 +244,7 @@ class WorkspaceManagerDeleteTest {
                 "the legacy region foundation must be left untouched");
         // The documented contract: the slot mapping is retained so the
         // residual (inert) region is never reassigned over an uncleared build.
-        assertTrue(manager.layout().slotIfAssigned("legacy").isPresent(),
+        assertTrue(legacyManager.layout().slotIfAssigned("legacy").isPresent(),
                 "the legacy slot mapping is deliberately retained");
     }
 
@@ -246,20 +253,35 @@ class WorkspaceManagerDeleteTest {
             throws Exception {
         stubSharedLevel(new HashMap<>(), new AtomicInteger());
         repositories.createRepository("legacy");
-        manager.selectWorkspace("legacy");
+        // Legacy-only behavior as above: a metadata-less manager is the
+        // documented route to the shared-workspace path.
+        WorkspaceManager legacyManager = legacyManager();
+        legacyManager.selectWorkspace("legacy");
         ServerPlayer inside = playerInDimension(WorkspaceLayout.DIMENSION_ID);
         when(playerList.getPlayers()).thenReturn(List.of(inside));
 
         IllegalStateException failure = assertThrows(IllegalStateException.class,
-                () -> manager.deleteRepository("legacy"));
+                () -> legacyManager.deleteRepository("legacy"));
         assertTrue(failure.getMessage().contains("exit first"));
         assertTrue(failure.getMessage().contains(WorkspaceLayout.DIMENSION_ID.toString()));
         assertTrue(Files.exists(repositories.repositoryDirectory("legacy")));
-        assertEquals("legacy", manager.activeRepository(),
+        assertEquals("legacy", legacyManager.activeRepository(),
                 "a blocked delete must not change the active repository");
     }
 
     // --- helpers ---------------------------------------------------------------
+
+    /**
+     * Task 40: a metadata-less manager — the documented legacy contract.  It
+     * shares the layout and block-ignore store with the test's metadata-backed
+     * manager so both observe the same durable state, but without a metadata
+     * store a fresh assignment always takes the legacy shared-workspace path
+     * (first-use foundation included), which is what the legacy deletion
+     * tests exercise.
+     */
+    private WorkspaceManager legacyManager() {
+        return new WorkspaceManager(server, repositories, manager.layout(), null, blockIgnores);
+    }
 
     /**
      * Writes a v2 metadata row pre-assigning {@code repository} to its

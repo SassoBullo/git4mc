@@ -50,6 +50,18 @@ import java.util.concurrent.ConcurrentHashMap;
  * and use the default representation, and the first persist rewrites the
  * state in v2 form.</p>
  *
+ * <p>Task 35 (GitHub issue #7) bumped the state header to v3, which appends
+ * one foundation-material field per entry.  Existing v1 and v2 files remain
+ * readable; their entries use the default material (bedrock), and the first
+ * persist rewrites the state in v3 form.  The same task added the validated
+ * variable-bounds setter ({@link #setBounds}); the bounds components of
+ * loaded rows are deliberately not re-validated, so older state stays
+ * readable exactly as it is and the workspace manager re-validates every
+ * resolved region against the live dimension at operation time.  The task's
+ * 2027-01-01 design change added the reserved {@link #NO_PLATFORM_MATERIAL}
+ * sentinel: a repository configured with it has no foundation layer and the
+ * workspace manager lays nothing there.</p>
+ *
  * <p>The legacy {@code workspace-layout.tsv} slot assignments remain readable
  * migration input only.  This metadata is the future authoritative
  * repository-to-dimension mapping; the old layout file is never rewritten or
@@ -69,16 +81,43 @@ public final class DimensionMetadata {
     public static final Vec3i DEFAULT_BOUNDS_SIZE = new Vec3i(64, 256, 64);
 
     private static final String STATE_FILE_NAME = "dimension-metadata.tsv";
-    /** Current header; v2 rows append the display-icon field to the v1 shape. */
-    private static final String STATE_HEADER = "# git4mc dimension metadata v2";
-    /** Legacy header; v1 rows stay readable and carry no icon field. */
-    private static final String LEGACY_STATE_HEADER = "# git4mc dimension metadata v1";
-    /** Number of fields in a v2 row: pool index, repository, origin xyz, size xyz, icon. */
+    /** Current header; v3 rows append the foundation-material field to the v2 shape. */
+    private static final String STATE_HEADER = "# git4mc dimension metadata v3";
+    /** Legacy header; v2 rows stay readable and carry no material field. */
+    private static final String LEGACY_V2_STATE_HEADER = "# git4mc dimension metadata v2";
+    /** Legacy header; v1 rows stay readable and carry no icon or material field. */
+    private static final String LEGACY_V1_STATE_HEADER = "# git4mc dimension metadata v1";
+    /** Number of fields in a v3 row: pool index, repository, origin xyz, size xyz, icon, material. */
+    private static final int V3_FIELD_COUNT = 10;
+    /** Number of fields in a legacy v2 row (no material). */
     private static final int V2_FIELD_COUNT = 9;
-    /** Number of fields in a legacy v1 row (no icon). */
+    /** Number of fields in a legacy v1 row (no icon, no material). */
     private static final int V1_FIELD_COUNT = 8;
     /** Storage bound for an icon identifier; block registry IDs are far shorter. */
     static final int MAX_ICON_LENGTH = 128;
+    /** Storage bound for a foundation material identifier; registry IDs are far shorter. */
+    static final int MAX_MATERIAL_LENGTH = 128;
+    /**
+     * Task 35 (design change 2027-01-01): the reserved no-platform sentinel
+     * foundation material.  A repository whose material is this sentinel has
+     * NO foundation layer: the workspace manager lays nothing at the region
+     * bottom (the flat pool generator leaves it as air), and the switch takes
+     * effect on the next explicit reset or foundation laying — it never
+     * erases an existing foundation layer by itself.  The literal is
+     * namespaced into git4mc's own resource namespace, so it can never
+     * collide with a real block registry id; {@link #validateMaterial}
+     * accepts it like any other identifier.
+     */
+    public static final String NO_PLATFORM_MATERIAL = "git4mc:none";
+    /**
+     * Task 35: the workspace dimension type floor (min_y = 0).  The pool
+     * dimensions share the {@code git4mc:workspace} type, which task 35
+     * deliberately does not migrate: configured bounds stay within the
+     * underground Y 0..255.
+     */
+    public static final int DIMENSION_MIN_Y = 0;
+    /** Task 35: the workspace dimension type height; bounds may not grow past the floor plus this. */
+    public static final int DIMENSION_HEIGHT = 256;
     private static final long MAX_STATE_BYTES = 16L * 1024L * 1024L;
     private static final Map<Path, Object> STATE_LOCKS = new ConcurrentHashMap<>();
 
@@ -224,61 +263,115 @@ public final class DimensionMetadata {
         String validRepository = RepoManager.validateRepositoryName(repository);
         // Validate before any mutation so a rejected icon cannot change state.
         validateIcon(icon);
+        return mutateEntry(validRepository, entry -> entry.withIcon(icon));
+    }
+
+    // Task 44: clearIcon (the icon reset operation) was removed entirely.
+    // Entry.withIcon remains the generic record helper used by setIcon; the
+    // default representation is simply a null icon field.
+
+    /**
+     * Task 35 (GitHub issue #7): sets the repository's foundation material
+     * and persists the result atomically.  A repository without a metadata
+     * entry receives its deterministic pool assignment first, with the same
+     * probing and pool-full semantics as {@link #assign}.  Invalid material
+     * identifiers are rejected before any state changes; a failed persist
+     * rolls the in-memory entry back.  The identifier is resolved to a
+     * registry block when the foundation is laid; this store enforces only
+     * the basic storage constraints (see {@link #validateMaterial(String)}),
+     * exactly like the display icon.
+     *
+     * <p>An unset material (the default) means the legacy bedrock
+     * foundation; the reserved {@link #NO_PLATFORM_MATERIAL} sentinel means
+     * no foundation layer at all (the workspace manager lays nothing).
+     * Changing the material does NOT rewrite an existing foundation layer:
+     * the foundation scan recognises both the configured material and the
+     * legacy bedrock, so the new material takes effect on the next explicit
+     * reset or foundation laying and an idempotent re-initialization never
+     * erases the placed layer.</p>
+     *
+     * @throws IllegalArgumentException if {@code material} violates the
+     *         storage constraints
+     * @throws IllegalStateException if the pool is full and the repository is
+     *         not assigned yet
+     */
+    public Entry setFoundationMaterial(String repository, String material) {
+        Objects.requireNonNull(material, "material");
+        String validRepository = RepoManager.validateRepositoryName(repository);
+        // Validate before any mutation so a rejected material cannot change state.
+        validateMaterial(material);
+        return mutateEntry(validRepository, entry -> entry.withMaterial(material));
+    }
+
+    /**
+     * Task 35 (GitHub issue #7): sets the repository's workspace bounds
+     * (origin plus size) and persists the result atomically.  A repository
+     * without a metadata entry receives its deterministic pool assignment
+     * first, with the same probing and pool-full semantics as
+     * {@link #assign}.  The bounds are validated before any state changes —
+     * the origin stays within the workspace dimension's Y range, every size
+     * component is positive, the horizontal footprint stays within
+     * {@link BuildSnapshot#MAX_FOOTPRINT}, and the block volume stays within
+     * {@link BuildSnapshot#MAX_BLOCK_VOLUME} (see {@link #validateBounds}) —
+     * and a failed persist rolls the in-memory entry back.
+     *
+     * <p>The new bounds take effect on the next workspace operation: the
+     * resolver re-validates the resolved region against the live dimension,
+     * and an existing foundation or build is never moved, resized, or
+     * erased by a bounds change alone.</p>
+     *
+     * @throws IllegalArgumentException if {@code bounds} violates the
+     *         configuration constraints
+     * @throws IllegalStateException if the pool is full and the repository is
+     *         not assigned yet
+     */
+    public Entry setBounds(String repository, Bounds bounds) {
+        Objects.requireNonNull(bounds, "bounds");
+        String validRepository = RepoManager.validateRepositoryName(repository);
+        // Validate before any mutation so rejected bounds cannot change state.
+        validateBounds(bounds);
+        return mutateEntry(validRepository, entry -> entry.withBounds(bounds));
+    }
+
+    /**
+     * The shared mutation core behind {@link #setIcon},
+     * {@link #setFoundationMaterial}, and {@link #setBounds}: validation is
+     * the caller's job before calling this; the repository receives its
+     * deterministic pool assignment when it is not assigned yet, the
+     * mutation is applied, and the result is persisted atomically.  A failed
+     * persist rolls the in-memory state back, so a change which could not be
+     * made durable never leaks into later reads.
+     */
+    private Entry mutateEntry(String repository, java.util.function.Function<Entry, Entry> mutation) {
         synchronized (mutex) {
             reloadIfPresent();
-            Entry existing = entriesByRepository.get(validRepository);
+            Entry existing = entriesByRepository.get(repository);
             Entry updated;
             boolean assignedHere = existing == null;
             if (existing != null) {
-                updated = existing.withIcon(icon);
+                updated = mutation.apply(existing);
             } else {
-                updated = new Entry(validRepository, findFreePoolIndex(validRepository),
-                        Bounds.defaultBounds(), icon);
+                updated = mutation.apply(new Entry(repository, findFreePoolIndex(repository),
+                        Bounds.defaultBounds()));
             }
-            entriesByRepository.put(validRepository, updated);
+            entriesByRepository.put(repository, updated);
             if (assignedHere) {
-                repositoriesByIndex.put(updated.poolIndex(), validRepository);
+                repositoriesByIndex.put(updated.poolIndex(), repository);
             }
             try {
                 persist();
             } catch (RuntimeException e) {
                 // Keep the in-memory state consistent with the durable state
-                // when the icon change could not be saved.
+                // when the change could not be saved.
                 if (assignedHere) {
-                    entriesByRepository.remove(validRepository);
+                    entriesByRepository.remove(repository);
                     repositoriesByIndex.remove(updated.poolIndex());
                 } else {
-                    entriesByRepository.put(validRepository, existing);
+                    entriesByRepository.put(repository, existing);
                 }
                 throw e;
             }
             return updated;
-        }
-    }
-
-    /**
-     * Resets the repository's display icon to the default representation and
-     * persists the result.  Clearing a repository without an entry — or an
-     * entry that already uses the default icon — is a no-op that never
-     * rewrites the state file.  A failed persist rolls the in-memory entry
-     * back.
-     */
-    public void clearIcon(String repository) {
-        String validRepository = RepoManager.validateRepositoryName(repository);
-        synchronized (mutex) {
-            reloadIfPresent();
-            Entry existing = entriesByRepository.get(validRepository);
-            if (existing == null || existing.icon() == null) {
-                return;
-            }
-            Entry cleared = existing.withIcon(null);
-            entriesByRepository.put(validRepository, cleared);
-            try {
-                persist();
-            } catch (RuntimeException e) {
-                entriesByRepository.put(validRepository, existing);
-                throw e;
-            }
         }
     }
 
@@ -326,6 +419,80 @@ public final class DimensionMetadata {
                         "Icon identifier must not contain whitespace or control characters");
             }
         }
+    }
+
+    /**
+     * Task 35 (design change 2027-01-01): whether a foundation material
+     * identifier is the reserved {@link #NO_PLATFORM_MATERIAL} sentinel —
+     * the no-platform configuration in which the workspace manager lays no
+     * foundation layer at all.  {@code null} (the default bedrock) and any
+     * real block identifier are not the sentinel.
+     */
+    public static boolean isNoPlatform(String material) {
+        return NO_PLATFORM_MATERIAL.equals(material);
+    }
+
+    /**
+     * Task 35: validates the basic storage constraints of a foundation
+     * material identifier, mirroring {@link #validateIcon}.  Like the icon,
+     * this store deliberately never accesses the block registry: whether the
+     * identifier resolves to a real block is checked at the command/GUI
+     * boundary before persisting, and an identifier which no longer resolves
+     * falls back to the default bedrock when the foundation is laid.  The
+     * reserved {@link #NO_PLATFORM_MATERIAL} sentinel passes validation like
+     * any other identifier: it is interpreted by the workspace manager (no
+     * foundation is laid) rather than resolved against the registry.
+     */
+    static void validateMaterial(String material) {
+        if (material == null) {
+            // A missing material means the default bedrock foundation.
+            return;
+        }
+        if (material.isEmpty() || material.length() > MAX_MATERIAL_LENGTH) {
+            throw new IllegalArgumentException("Foundation material identifier must be 1 to "
+                    + MAX_MATERIAL_LENGTH + " characters long");
+        }
+        for (int i = 0; i < material.length(); i++) {
+            char character = material.charAt(i);
+            if (Character.isWhitespace(character) || character < 0x20 || character == 0x7F) {
+                throw new IllegalArgumentException(
+                        "Foundation material identifier must not contain whitespace or control characters");
+            }
+        }
+    }
+
+    /**
+     * Task 35: validates the variable bounds a repository may configure.
+     * The origin stays within the workspace dimension's Y range (the pool
+     * dimensions share the {@code git4mc:workspace} type: min_y 0, height
+     * 256), every size component is positive (the {@link Bounds} record
+     * itself), the horizontal footprint stays within
+     * {@link BuildSnapshot#MAX_FOOTPRINT}, and the block volume stays within
+     * {@link BuildSnapshot#MAX_BLOCK_VOLUME}.
+     *
+     * <p>Loaded state is deliberately NOT re-validated against these rules:
+     * older files stay readable exactly as they are, and the workspace
+     * manager re-validates every resolved region against the live dimension
+     * at operation time.</p>
+     */
+    static void validateBounds(Bounds bounds) {
+        Objects.requireNonNull(bounds, "bounds");
+        BlockPos origin = bounds.origin();
+        Vec3i size = bounds.size();
+        if (origin.getY() < DIMENSION_MIN_Y) {
+            throw new IllegalArgumentException("Bounds origin Y must not be below "
+                    + DIMENSION_MIN_Y);
+        }
+        if ((long) origin.getY() + size.getY() > (long) DIMENSION_MIN_Y + DIMENSION_HEIGHT) {
+            throw new IllegalArgumentException("Bounds must fit within the workspace dimension Y range "
+                    + DIMENSION_MIN_Y + ".." + (DIMENSION_MIN_Y + DIMENSION_HEIGHT - 1));
+        }
+        if (size.getX() > BuildSnapshot.MAX_FOOTPRINT || size.getZ() > BuildSnapshot.MAX_FOOTPRINT) {
+            throw new IllegalArgumentException("Bounds footprint " + size
+                    + " exceeds the maximum footprint of " + BuildSnapshot.MAX_FOOTPRINT
+                    + " per horizontal axis");
+        }
+        BuildSnapshot.validateBlockVolume(size);
     }
 
     /**
@@ -387,7 +554,8 @@ public final class DimensionMetadata {
                 boolean headerSeen = false;
                 // The header version selects the expected row shape, so a row
                 // can never be misread across versions: v1 rows carry eight
-                // fields, v2 rows append the display-icon field.
+                // fields, v2 rows append the display-icon field, and v3 rows
+                // append the foundation-material field.
                 int expectedFields = -1;
                 while ((line = reader.readLine()) != null) {
                     lineNumber++;
@@ -399,12 +567,15 @@ public final class DimensionMetadata {
                         // later comment lines are tolerated like in the layout
                         // file, but an entry without the header is malformed.
                         if (STATE_HEADER.equals(line)) {
+                            expectedFields = V3_FIELD_COUNT;
+                        } else if (LEGACY_V2_STATE_HEADER.equals(line)) {
                             expectedFields = V2_FIELD_COUNT;
-                        } else if (LEGACY_STATE_HEADER.equals(line)) {
+                        } else if (LEGACY_V1_STATE_HEADER.equals(line)) {
                             expectedFields = V1_FIELD_COUNT;
                         } else {
                             throw stateError(lineNumber, "expected header '" + STATE_HEADER
-                                    + "' or legacy header '" + LEGACY_STATE_HEADER + "'");
+                                    + "' or legacy header '" + LEGACY_V2_STATE_HEADER
+                                    + "' or '" + LEGACY_V1_STATE_HEADER + "'");
                         }
                         headerSeen = true;
                         continue;
@@ -416,7 +587,8 @@ public final class DimensionMetadata {
                     if (fields.length != expectedFields) {
                         throw stateError(lineNumber, "expected " + expectedFields
                                 + " tab-separated fields (pool index, repository, origin,"
-                                + " size" + (expectedFields == V2_FIELD_COUNT ? ", icon" : "")
+                                + " size" + (expectedFields >= V2_FIELD_COUNT ? ", icon" : "")
+                                + (expectedFields == V3_FIELD_COUNT ? ", material" : "")
                                 + ")");
                     }
                     final int poolIndex;
@@ -451,21 +623,33 @@ public final class DimensionMetadata {
                     } catch (IllegalArgumentException e) {
                         throw stateError(lineNumber, "non-positive bounds: " + e.getMessage());
                     }
-                    // Legacy v1 rows have no icon field; an empty v2 icon
-                    // field is the default representation.
-                    String icon = expectedFields == V2_FIELD_COUNT ? fields[V2_FIELD_COUNT - 1] : null;
+                    // Legacy v1 rows have no icon or material field; an empty
+                    // v2 icon or v3 material field is the default
+                    // representation.
+                    String icon = expectedFields >= V2_FIELD_COUNT
+                            ? fields[V2_FIELD_COUNT - 1] : null;
                     if (icon != null && icon.isEmpty()) {
                         icon = null;
+                    }
+                    String material = expectedFields == V3_FIELD_COUNT
+                            ? fields[V3_FIELD_COUNT - 1] : null;
+                    if (material != null && material.isEmpty()) {
+                        material = null;
                     }
                     try {
                         validateIcon(icon);
                     } catch (IllegalArgumentException e) {
                         throw stateError(lineNumber, "invalid icon: " + e.getMessage());
                     }
+                    try {
+                        validateMaterial(material);
+                    } catch (IllegalArgumentException e) {
+                        throw stateError(lineNumber, "invalid foundation material: " + e.getMessage());
+                    }
                     if (newEntries.containsKey(repository) || newRepositories.containsKey(poolIndex)) {
                         throw stateError(lineNumber, "duplicate repository or pool index assignment");
                     }
-                    Entry entry = new Entry(repository, poolIndex, bounds, icon);
+                    Entry entry = new Entry(repository, poolIndex, bounds, icon, material);
                     newEntries.put(repository, entry);
                     newRepositories.put(poolIndex, repository);
                 }
@@ -522,6 +706,11 @@ public final class DimensionMetadata {
                                     // An unset icon is persisted as an empty
                                     // field, which loads back as the default.
                                     writer.write(entry.icon() == null ? "" : entry.icon());
+                                    writer.write('\t');
+                                    // An unset foundation material is
+                                    // persisted as an empty field, which
+                                    // loads back as the default bedrock.
+                                    writer.write(entry.material() == null ? "" : entry.material());
                                     writer.newLine();
                                 } catch (IOException e) {
                                     throw new WriterException(e);
@@ -550,14 +739,23 @@ public final class DimensionMetadata {
     }
 
     /**
-     * One repository's stable pool identity, initial workspace bounds, and
-     * optional display icon.  A {@code null} icon means the repository uses
-     * the default representation.
+     * One repository's stable pool identity, workspace bounds, optional
+     * display icon, and optional foundation material.  A {@code null} icon
+     * means the repository uses the default representation; a {@code null}
+     * material means the default bedrock foundation, and the {@link
+     * #NO_PLATFORM_MATERIAL} sentinel means no foundation layer at all
+     * (task 35 and its 2027-01-01 design change).
      */
-    public record Entry(String repository, int poolIndex, Bounds bounds, String icon) {
-        /** Creates an entry without a display icon (the default). */
+    public record Entry(String repository, int poolIndex, Bounds bounds, String icon,
+            String material) {
+        /** Creates an entry without a display icon or foundation material (the defaults). */
         public Entry(String repository, int poolIndex, Bounds bounds) {
-            this(repository, poolIndex, bounds, null);
+            this(repository, poolIndex, bounds, null, null);
+        }
+
+        /** Creates an entry without a foundation material (the default). */
+        public Entry(String repository, int poolIndex, Bounds bounds, String icon) {
+            this(repository, poolIndex, bounds, icon, null);
         }
 
         public Entry {
@@ -565,11 +763,22 @@ public final class DimensionMetadata {
             validatePoolIndex(poolIndex);
             Objects.requireNonNull(bounds, "bounds");
             validateIcon(icon);
+            validateMaterial(material);
         }
 
         /** Returns a copy of this entry whose display icon is {@code newIcon}. */
         public Entry withIcon(String newIcon) {
-            return new Entry(repository, poolIndex, bounds, newIcon);
+            return new Entry(repository, poolIndex, bounds, newIcon, material);
+        }
+
+        /** Returns a copy of this entry whose foundation material is {@code newMaterial}. */
+        public Entry withMaterial(String newMaterial) {
+            return new Entry(repository, poolIndex, bounds, icon, newMaterial);
+        }
+
+        /** Returns a copy of this entry whose workspace bounds are {@code newBounds}. */
+        public Entry withBounds(Bounds newBounds) {
+            return new Entry(repository, poolIndex, newBounds, icon, material);
         }
 
         /** The pool dimension ID derived from this entry's pool index. */
